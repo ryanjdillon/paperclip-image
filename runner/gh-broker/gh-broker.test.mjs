@@ -8,8 +8,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  AUTHOR_WAIT_MS, BrokerError, CREDENTIALS_PATH, FAILURE_HOLD_MS, GITHUB_API, MAX_BODY_BYTES, PERMISSIONS,
-  REFRESH_MARGIN_MS, appJwt, createBroker, createIdentitySource, createTokenSource, credentialEnvironment,
+  AUTHOR_WAIT_MS, BrokerError, CREDENTIALS_PATH, FAILURE_HOLD_MS, FALLBACK_AUTHOR, GITHUB_API, MAX_BODY_BYTES,
+  PERMISSIONS, REFRESH_MARGIN_MS, STALE_TOKEN_MIN_MS, appJwt, createBroker, createIdentitySource, createTokenSource, credentialEnvironment,
   listenWithRetry, loggablePath, parseRepositories, readAppConfig, writeAuthorFile,
 } from "./gh-broker.mjs";
 import { parseCredentialRequest } from "./gh-broker-client.mjs";
@@ -162,11 +162,46 @@ test("token source: a failed mint is held briefly, then tried again", async () =
   assert.equal((await token()).token, MINTED);
 });
 
+test("token source: a failed refresh keeps the cached token while it is still valid", async () => {
+  let clock = 1_000_000;
+  const expiresAt = clock + 3_600_000;
+  const { impl, calls } = fakeGitHub({
+    clock: () => clock,
+    mint: (body, n) => n === 0
+      ? json(201, { token: MINTED, expires_at: new Date(expiresAt).toISOString(), repositories: [{ name: "skrap" }] })
+      : json(502, { message: "Bad Gateway" }),
+  });
+  const token = createTokenSource({ readConfig: () => APP, repositories: REPOS, fetchImpl: impl, now: () => clock, logger: () => {} });
+  assert.equal((await token()).token, MINTED);
+  // Inside the refresh margin: the refresh fails, the old token is given.
+  clock = expiresAt - REFRESH_MARGIN_MS + 1;
+  assert.equal((await token()).token, MINTED);
+  // During the failure hold too, with no new mint.
+  assert.equal((await token()).token, MINTED);
+  assert.equal(mints(calls).length, 2);
+  // Too close to expiry: the fault is given.
+  clock = expiresAt - STALE_TOKEN_MIN_MS + 1;
+  await assert.rejects(token(), /HTTP 502/);
+});
+
+test("token source: repository names are compared without case", async () => {
+  const { impl } = fakeGitHub({
+    mint: () => json(201, {
+      token: MINTED, expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      permissions: PERMISSIONS, repositories: [{ name: "skrap" }],
+    }),
+  });
+  const token = createTokenSource({ readConfig: () => APP, repositories: ["Skrap"], fetchImpl: impl, logger: () => {} });
+  assert.equal((await token()).token, MINTED);
+});
+
 test("token source: refuses a token for other repositories or more permissions", async () => {
   for (const extra of [
     { repositories: [{ name: "skrap" }, { name: "secret-repo" }] },
     { permissions: { contents: "write", administration: "write" } },
     { permissions: { metadata: "write" } },
+    { permissions: { contents: "admin" } },
+    { repositories: [{ name: "skrap" }, {}] },
     { repositories: undefined },
     { repositories: [] },
   ]) {
@@ -288,6 +323,17 @@ test("broker: the launcher's POST gets an available answer", async () => {
     // The second call uses the cached token.
     await send(b.port, { headers: launcherHeaders, body: "{}" });
     assert.equal(mints(b.calls).length, 1);
+  } finally { b.server.close(); }
+});
+
+test("broker: while the bot user is unknown, the author is the agents' identity", async () => {
+  const b = await startBroker({ author: async () => null });
+  try {
+    const body = JSON.parse((await send(b.port, { headers: launcherHeaders, body: "{}" })).body);
+    assert.equal(body.status, "available");
+    assert.equal(body.login, undefined);
+    assert.equal(body.env.GIT_AUTHOR_NAME, FALLBACK_AUTHOR.name);
+    assert.equal(body.env.GIT_COMMITTER_EMAIL, FALLBACK_AUTHOR.email);
   } finally { b.server.close(); }
 });
 
