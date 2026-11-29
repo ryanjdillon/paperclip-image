@@ -316,19 +316,25 @@ The runner itself:
     (`GH_BROKER_HOST`, `GH_BROKER_PORT`).
   - `GH_BROKER_REPOSITORIES`: a comma list of repository names, without the
     owner (for example `skrap,dillonteknisk-docs`). Each token is limited to
-    these repositories and to the permissions `contents: write`,
-    `pull_requests: write` and `metadata: read`. An invalid name, or an
+    these repositories. By default, it is also limited to the permissions
+    `contents: write`, `pull_requests: write` and `metadata: read` (see
+    `GH_BROKER_PERMISSIONS`). An invalid name, or an
     empty list, gives no token. The broker refuses a token that GitHub
     grants for more repositories or permissions.
   - `GH_BROKER_PERMISSIONS` (optional): a comma list of `name=level` that
-    replaces the default permissions, for an App that has less (DIL-1095:
-    `winston-reviewer` has `contents: read`, so its runner sets
-    `contents=read,pull_requests=write`). Only `contents` and
-    `pull_requests` (`read` or `write`) and `metadata` (`read`) are
-    allowed. A permission that the list leaves out is not asked for;
-    `metadata=read` is always asked for. GitHub refuses the whole request
-    when it asks for more than the App has, so set this to the App's
-    permissions or lower. An invalid entry gives no token.
+    replaces the default permissions, for an App that has fewer
+    permissions. Example (DIL-1095): `winston-reviewer` has
+    `contents: read`, so its runner sets
+    `contents=read,pull_requests=write`.
+    - Allowed entries: `contents=read`, `contents=write`,
+      `pull_requests=read`, `pull_requests=write` and `metadata=read`.
+      Names and levels are lower case, with no space around `=`.
+    - The broker does not ask for a permission that the list leaves out.
+      It always asks for `metadata=read`.
+    - GitHub refuses the whole request when it asks for more than the App
+      has. Set the list to the App's permissions or lower.
+    - An invalid entry gives no token. The broker logs the fault, stays
+      up, and answers every request with `unavailable` and the reason.
   - The broker keeps a token until 5 minutes before it expires (GitHub
     gives one hour). After a failed mint it waits 10 s before it tries
     again. Its calls to GitHub time out after 8 s, so a run gets a reason

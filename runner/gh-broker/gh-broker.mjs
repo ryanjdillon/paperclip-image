@@ -2,8 +2,9 @@
 // sidecar in the runner pod, as its own UID, and it is the only container
 // that mounts the GitHub App's private key. It mints installation tokens for
 // a fixed list of repositories, with contents write, pull_requests write and
-// metadata read (GH_BROKER_PERMISSIONS can lower contents and pull_requests
-// to read), and keeps each token until 5 minutes before it expires.
+// metadata read by default (GH_BROKER_PERMISSIONS can lower contents and
+// pull_requests to read, or leave them out), and keeps each token until 5
+// minutes before it expires.
 //
 // It serves Paperclip's launcher contract (Paperclip 2026.1117.0,
 // packages/adapter-utils/src/github-launcher.ts:100-150). The git and gh
@@ -187,6 +188,7 @@ export function createTokenSource({
   let failure = null;
   let inFlight = null;
   async function mint() {
+    if (!wantedPermissions) throw new BrokerError("no permissions are configured (GH_BROKER_PERMISSIONS)");
     if (!repositories.length) throw new BrokerError("no repositories are configured (GH_BROKER_REPOSITORIES)");
     const config = readConfig();
     const response = await fetchImpl(`${GITHUB_API}/app/installations/${config.installationId}/access_tokens`, {
@@ -438,6 +440,23 @@ export function createBroker({ token, author, configError = null, logger = defau
   });
 }
 
+/**
+ * The repositories and permissions from the environment. A fault gives
+ * `configError`, no repositories and no permissions, so that nothing is
+ * minted: the broker still serves and answers "unavailable" with the reason.
+ */
+export function readBrokerConfig(env) {
+  try {
+    return {
+      repositories: parseRepositories(env.GH_BROKER_REPOSITORIES),
+      permissions: parsePermissions(env.GH_BROKER_PERMISSIONS),
+      configError: null,
+    };
+  } catch (error) {
+    return { repositories: [], permissions: null, configError: error };
+  }
+}
+
 /** True for an error that a network or upstream fault causes. */
 export function isNetworkError(error) {
   if (error instanceof BrokerError) return true;
@@ -488,13 +507,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const host = env.GH_BROKER_HOST ?? "127.0.0.1";
   const secretDir = env.GH_BROKER_SECRET_DIR ?? DEFAULT_SECRET_DIR;
   const authorFile = env.GH_BROKER_AUTHOR_FILE ?? "";
-  let repositories = [];
-  let permissions = PERMISSIONS;
-  let configError = null;
-  try {
-    repositories = parseRepositories(env.GH_BROKER_REPOSITORIES);
-    permissions = parsePermissions(env.GH_BROKER_PERMISSIONS);
-  } catch (error) { configError = error; }
+  const { repositories, permissions, configError } = readBrokerConfig(env);
   if (configError) defaultLogger(configError.message);
   else {
     defaultLogger(`repositories: ${repositories.join(", ") || "(none)"}`);

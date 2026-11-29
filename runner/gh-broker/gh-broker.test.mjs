@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   AUTHOR_WAIT_MS, BrokerError, CREDENTIALS_PATH, FAILURE_HOLD_MS, FALLBACK_AUTHOR, GITHUB_API, MAX_BODY_BYTES,
   PERMISSIONS, REFRESH_MARGIN_MS, STALE_TOKEN_MIN_MS, appJwt, createBroker, createIdentitySource, createTokenSource, credentialEnvironment,
-  listenWithRetry, loggablePath, parsePermissions, parseRepositories, readAppConfig, writeAuthorFile,
+  listenWithRetry, loggablePath, parsePermissions, parseRepositories, readAppConfig, readBrokerConfig, writeAuthorFile,
 } from "./gh-broker.mjs";
 import { parseCredentialRequest } from "./gh-broker-client.mjs";
 
@@ -129,13 +129,31 @@ test("token source: asks for the listed repositories and the three permissions o
 test("parsePermissions: default, lower levels only, metadata always read; a bad entry is an error", () => {
   assert.deepEqual(parsePermissions(undefined), PERMISSIONS);
   assert.deepEqual(parsePermissions(" "), PERMISSIONS);
-  assert.notEqual(parsePermissions(""), PERMISSIONS);
+  assert.ok(!Object.isFrozen(parsePermissions("")));
+  assert.deepEqual(parsePermissions("metadata=read"), { metadata: "read" });
   assert.deepEqual(parsePermissions("contents=read, pull_requests=write"), { contents: "read", pull_requests: "write", metadata: "read" });
   assert.deepEqual(parsePermissions("pull_requests=read"), { pull_requests: "read", metadata: "read" });
   assert.deepEqual(parsePermissions("contents=write,pull_requests=write,metadata=read"), PERMISSIONS);
   for (const bad of ["contents=admin", "metadata=write", "workflows=write", "administration=read", "contents", "contents=read,contents=write", "Contents=read", "contents = read=write"]) {
     assert.throws(() => parsePermissions(bad), BrokerError, bad);
   }
+});
+
+test("readBrokerConfig: a bad entry gives a config error and nothing to mint with", async () => {
+  assert.deepEqual(readBrokerConfig({ GH_BROKER_REPOSITORIES: "skrap", GH_BROKER_PERMISSIONS: "contents=read" }), {
+    repositories: ["skrap"], permissions: { contents: "read", metadata: "read" }, configError: null,
+  });
+  assert.deepEqual(readBrokerConfig({ GH_BROKER_REPOSITORIES: "skrap" }).permissions, PERMISSIONS);
+  for (const env of [{ GH_BROKER_REPOSITORIES: "skrap", GH_BROKER_PERMISSIONS: "contents=admin" }, { GH_BROKER_REPOSITORIES: "a/b" }]) {
+    const config = readBrokerConfig(env);
+    assert.ok(config.configError instanceof BrokerError);
+    assert.deepEqual(config.repositories, []);
+    assert.equal(config.permissions, null);
+  }
+  const { impl, calls } = fakeGitHub();
+  const token = createTokenSource({ readConfig: () => APP, repositories: REPOS, permissions: null, fetchImpl: impl, logger: () => {} });
+  await assert.rejects(token(), /no permissions are configured/);
+  assert.equal(mints(calls).length, 0);
 });
 
 test("token source: asks for and accepts only the configured permissions", async () => {
