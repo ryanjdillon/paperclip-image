@@ -364,6 +364,12 @@ The runner itself:
     the https helper. The rewrite is a prefix match, so it also catches
     any `https://github.com/ryanjdillon/skrap*` URL (for example
     `skrap-mirror`).
+  - Deployment settings: `/etc/gitconfig` ends with an include of
+    `/etc/paperclip-runner/git/gitconfig`, which git ignores when it is
+    missing. Mount a ConfigMap directory there to add settings (for example
+    a rewrite to another deploy key). Do not mount a file over
+    `/etc/gitconfig`: that hides the credential helper and the author
+    include above.
   - The broker answers `POST /runtime-tools/github/credentials` and
     `GET /healthz` only. Everything else gets 404. It never forwards a
     request to the Paperclip server, so the alias opens no path to it. It

@@ -317,9 +317,10 @@ COPY --chmod=755 ssh-proxy-connect.sh /usr/local/bin/ssh-proxy-connect
 COPY github_known_hosts /etc/ssh/github_known_hosts
 COPY gitconfig /etc/gitconfig
 # The credential helper for https://github.com is gh-broker-client, after an
-# empty helper, and the author include points at the broker's file.
+# empty helper, the author include points at the broker's file, and the
+# deployment's include comes last.
 RUN [ "$(git config --system --get-all credential.https://github.com.helper | tr '\n' ,)" = ",/usr/local/bin/gh-broker-client," ] \
- && [ "$(git config --system --get include.path)" = /run/gh-broker/author.gitconfig ] \
+ && [ "$(git config --system --get-all include.path | tr '\n' ,)" = "/run/gh-broker/author.gitconfig,/etc/paperclip-runner/git/gitconfig," ] \
  && [ "$(git config --system --get user.name)" = "dillonteknisk agents" ]
 # ssh-proxy-connect, with a stub netcat that prints its arguments: direct
 # without a proxy, a CONNECT tunnel with https_proxy and with HTTPS_PROXY
