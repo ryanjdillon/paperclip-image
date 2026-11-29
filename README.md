@@ -535,15 +535,23 @@ toolchain exists only in its flake runs `nix develop` here.
 - `/etc/nix/nix.conf` allows cache.nixos.org only, with signatures required,
   and ignores a flake's `nixConfig`. There is no build sandbox (it needs
   user namespaces, which RuntimeDefault seccomp refuses). Builds unpack in
-  `/nix/var/nix/builds`, and Nix never collects garbage during a build.
+  `/nix/var/nix/builds`, Nix never collects garbage on its own during a
+  build, and there are no flake registries and no build logs.
 - Mount the store volume at `/nix`, writable by 1001. Runner pods of one
   scale set can share the volume.
 - The command, `arc-runner-start` (`start.sh`), holds a shared lock on
-  `/nix/var/arc-runner.lock` while the runner runs. It collects garbage
-  only when it gets the lock exclusively, that is when no other job uses the
-  store, and only when the store is larger than `ARC_NIX_STORE_MAX_GIB`
-  (default 40). A job's GC roots do not outlive its pod, so this empties the
-  store. Without a writable `/nix` it only starts the runner.
+  `/nix/var/arc-runner.lock` while the runner runs, also while it waits for
+  a job. It collects garbage only when it gets the lock exclusively, that is
+  when no other runner is alive, and only when the store is larger than
+  `ARC_NIX_STORE_MAX_GIB` (default 40). A job's GC roots do not outlive its
+  pod, so this empties the store. Without a writable `/nix` it only starts
+  the runner. Maintenance is best effort: a failure is logged, and the
+  runner starts.
+- A scale set must not override the command, and must keep `minRunners` at
+  0 or 1: with more idle runners, garbage is never collected.
+- A job must not run `nix store gc`. The collector cannot see the roots of a
+  job in another pod, so it can delete paths that job uses. The image has
+  no `nix-collect-garbage`.
 - The jobs that share a store are one trust domain: a job can change a
   store path that a later job uses. Give each repo its own volume.
 

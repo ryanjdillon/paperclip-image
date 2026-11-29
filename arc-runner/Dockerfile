@@ -42,7 +42,8 @@ USER root
 
 # Nix: the binary and its classic-command names, and an image-owned nix.conf.
 COPY --from=nix /nix-static /usr/local/bin/nix
-RUN for n in nix-build nix-collect-garbage nix-env nix-hash nix-instantiate \
+# No nix-collect-garbage: a job must not collect garbage (start.sh).
+RUN for n in nix-build nix-env nix-hash nix-instantiate \
       nix-prefetch-url nix-shell nix-store; do \
       ln -s nix "/usr/local/bin/$n"; \
     done \
@@ -59,8 +60,13 @@ RUN mkdir -m 755 /nix && chown 1001:1001 /nix
 USER 1001:1001
 
 # Test the binary and nix.conf as the runner user, in a throwaway store.
+# Nix only warns about an unknown setting, so any output on stderr fails.
 RUN nix --store /tmp/nix-test store info \
+ && test -z "$(nix config show 2>&1 >/dev/null)" \
  && nix config show experimental-features | grep -qw flakes \
+ && test "$(nix config show store)" = local \
+ && test "$(nix config show sandbox)" = false \
+ && test "$(nix config show require-sigs)" = true \
  && rm -rf /tmp/nix-test
 
 CMD ["/usr/local/bin/arc-runner-start"]
