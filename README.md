@@ -4,12 +4,14 @@ Container images for the [Paperclip](https://paperclip.ing) deployment in
 [nix-config](https://github.com/ryanjdillon/nix-config) (`k3s/apps/paperclip`).
 The plugin code lives in
 [paperclip-linear](https://github.com/ryanjdillon/paperclip-linear); this
-repository only builds images.
+repository only builds images. It also builds the Actions runner image for
+nix-config, because it uses the same static Nix binary.
 
 | Directory | Image | Purpose |
 |---|---|---|
 | `runner/` | `ghcr.io/ryanjdillon/paperclip-agent-runner` | Target of a Paperclip `ssh` execution environment: agents run here, apart from the server and its secrets |
 | `sandbox-ssh/` | `ghcr.io/ryanjdillon/paperclip-sandbox-ssh` | Sandbox provider plugin that runs a Paperclip sandbox environment on the runner over SSH (see its README) |
+| `arc-runner/` | `ghcr.io/ryanjdillon/arc-runner` | The stock GitHub Actions runner with single-user Nix, for the self-hosted runner scale sets in nix-config (`docs/k3s/arc.md`) |
 
 The server image (Paperclip plus the paperclip-linear plugin) will move here
 from paperclip-linear.
@@ -504,6 +506,31 @@ server.
 
 When the server's SSH client dies mid-run, the agent gets no hang-up signal
 (there is no TTY); it runs until its next write fails, and tini reaps it.
+
+## ARC runner
+
+`arc-runner/` is the stock Actions runner image
+(`ghcr.io/actions/actions-runner`, by digest) with Nix added. The owner
+chose this over an image built with Nix (2026-11-29). A job in a repo whose
+toolchain exists only in its flake runs `nix develop` here.
+
+- Nix is the static binary at `/usr/local/bin/nix`, the same build method as
+  the agent runner, with flakes on. It is single-user: the runner user
+  (1001) owns the store, with no daemon and no sudo.
+- `/etc/nix/nix.conf` allows cache.nixos.org only, with signatures required,
+  and ignores a flake's `nixConfig`. There is no build sandbox (it needs
+  user namespaces, which RuntimeDefault seccomp refuses). Builds unpack in
+  `/nix/var/nix/builds`, and Nix never collects garbage during a build.
+- Mount the store volume at `/nix`, writable by 1001. Runner pods of one
+  scale set can share the volume.
+- The command, `arc-runner-start` (`start.sh`), holds a shared lock on
+  `/nix/var/arc-runner.lock` while the runner runs. It collects garbage
+  only when it gets the lock exclusively, that is when no other job uses the
+  store, and only when the store is larger than `ARC_NIX_STORE_MAX_GIB`
+  (default 40). A job's GC roots do not outlive its pod, so this empties the
+  store. Without a writable `/nix` it only starts the runner.
+- The jobs that share a store are one trust domain: a job can change a
+  store path that a later job uses. Give each repo its own volume.
 
 ## Build
 
