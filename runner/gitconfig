@@ -28,3 +28,10 @@
 [credential "https://github.com"]
 	helper =
 	helper = /usr/local/bin/gh-broker-client
+# Settings of the deployment (for example nix-config's rewrite of
+# dillonteknisk-docs to its own deploy key), from a ConfigMap that the runner
+# mounts as a directory. git ignores a missing include. Last, so that the
+# deployment can add to or override anything above without a copy of this
+# file over /etc/gitconfig.
+[include]
+	path = /etc/paperclip-runner/git/gitconfig
