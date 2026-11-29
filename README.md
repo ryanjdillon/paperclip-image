@@ -331,7 +331,11 @@ The runner itself:
     identity as a git config include. `/etc/gitconfig` includes
     `/run/gh-broker/author.gitconfig`, so mount an emptyDir there,
     writable in the broker and read-only in the runner. Without the file,
-    commits keep the name "dillonteknisk agents".
+    commits keep the name "dillonteknisk agents". A managed run also gets
+    "dillonteknisk agents" while the bot user is not known (the lookup is
+    slow or fails), not the launcher's own "Paperclip" author.
+  - When a refresh fails, the broker gives out the cached token while it
+    has at least one minute left.
   - The broker calls `api.github.com` through `HTTPS_PROXY`, with
     `NODE_USE_ENV_PROXY=1`. Set both in its container.
   - Managed runs (sandbox runs, and any run that Paperclip does not run in
@@ -349,7 +353,10 @@ The runner itself:
     `https://github.com` (it reads the token from `PAPERCLIP_GIT_TOKEN`),
     and rewrites `git@github.com:` and `ssh://git@github.com/` remotes to
     `https://github.com/`. A fault gives `status: "unavailable"` with a
-    reason, which the launcher prints.
+    reason, which the launcher prints. With a token, the launcher refuses
+    `gh repo create` and `gh repo fork` and names a `create_repository`
+    tool of the GitHub connection. This setup has no such tool, and the
+    token cannot create or fork a repository anyway.
   - Host-mode runs (Legacy SSH runs with no Paperclip GitHub connection
     and trust preset `standard`; a low-trust Legacy run is managed and uses
     the launchers). Paperclip uses the runner's own config there
@@ -392,7 +399,8 @@ The runner itself:
     restart the sidecar in a loop and make the runner pod NotReady, and SSH
     would stop for every agent. For the same reason the broker starts and
     answers "unavailable" when the Secret or the repository list is wrong.
-    Agents cannot run their own server on port 3100 in the runner.
+    The broker normally holds the port. A run can take it only while the
+    broker restarts.
   - A `paperclip_runner` (native) agent in a sandbox without a Paperclip
     GitHub connection: Paperclip gives its launchers no broker URL
     (`server/src/services/heartbeat-github-launchers.ts:18-46`), so its git

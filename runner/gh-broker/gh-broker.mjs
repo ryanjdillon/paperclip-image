@@ -41,6 +41,14 @@ export const REFRESH_MARGIN_MS = 5 * 60_000;
 // A failed mint is not tried again for this long, so that a fault at GitHub
 // does not turn every git command into an API call.
 export const FAILURE_HOLD_MS = 10_000;
+// When a refresh fails, the cached token is still given out while it has at
+// least this long left, so that a fault at GitHub inside the refresh margin
+// does not stop git.
+export const STALE_TOKEN_MIN_MS = 60_000;
+// The git author of a managed run while the App's bot user is not known (the
+// lookup is slow or fails). The same identity as /etc/gitconfig, so that a
+// managed commit never gets the launcher's own "Paperclip" author.
+export const FALLBACK_AUTHOR = Object.freeze({ name: "dillonteknisk agents", email: "agents@dillonteknisk.no" });
 // The launcher sends "{}". Anything much larger is not the launcher.
 export const MAX_BODY_BYTES = 64 * 1024;
 // Shorter than the launcher's own 10 s timeout, so that the launcher gets
@@ -161,12 +169,14 @@ export function createTokenSource({
     if (!Array.isArray(body.repositories) || !body.repositories.length) {
       throw new BrokerError("token mint: GitHub's answer does not list the repositories");
     }
+    // GitHub's repository names are not case-sensitive.
+    const wanted = new Set(repositories.map((name) => name.toLowerCase()));
     const granted = body.repositories.map((r) => r?.name);
-    const extra = granted.filter((name) => !repositories.includes(name));
+    const extra = granted.filter((name) => typeof name !== "string" || !wanted.has(name.toLowerCase()));
     if (extra.length) throw new BrokerError(`token mint: GitHub granted repositories outside the list (${extra.length})`);
     const permissions = body.permissions ?? {};
     for (const [name, level] of Object.entries(permissions)) {
-      if (!(name in PERMISSIONS) || (PERMISSIONS[name] === "read" && level !== "read")) {
+      if (!Object.hasOwn(PERMISSIONS, name) || level !== PERMISSIONS[name]) {
         throw new BrokerError(`token mint: GitHub granted a permission outside the list (${String(name).slice(0, 50)})`);
       }
     }
@@ -183,11 +193,20 @@ export function createTokenSource({
       throw error;
     }
   }
+  const stillValid = () => (cached && cached.expiresAt - now() > STALE_TOKEN_MIN_MS ? cached : null);
   return async function token() {
     if (cached && cached.expiresAt - now() > REFRESH_MARGIN_MS) return cached;
-    if (failure && failure.until > now()) throw failure.error;
+    if (failure && failure.until > now()) {
+      const usable = stillValid();
+      if (usable) return usable;
+      throw failure.error;
+    }
     inFlight ??= refresh().finally(() => { inFlight = null; });
-    return inFlight;
+    try { return await inFlight; } catch (error) {
+      const usable = stillValid();
+      if (usable) return usable;
+      throw error;
+    }
   };
 }
 
@@ -372,7 +391,7 @@ export function createBroker({ token, author, configError = null, logger = defau
         authenticationMode: "managed",
         source: "dedicated",
         ...(identity ? { login: identity.name } : {}),
-        env: credentialEnvironment(minted.token, identity),
+        env: credentialEnvironment(minted.token, identity ?? FALLBACK_AUTHOR),
       });
     } catch (error) {
       logger(where, "error:", error instanceof BrokerError ? error.message : (error?.code ?? "internal error"));
