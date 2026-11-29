@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   AUTHOR_WAIT_MS, BrokerError, CREDENTIALS_PATH, FAILURE_HOLD_MS, FALLBACK_AUTHOR, GITHUB_API, MAX_BODY_BYTES,
   PERMISSIONS, REFRESH_MARGIN_MS, STALE_TOKEN_MIN_MS, appJwt, createBroker, createIdentitySource, createTokenSource, credentialEnvironment,
-  listenWithRetry, loggablePath, parseRepositories, readAppConfig, writeAuthorFile,
+  listenWithRetry, loggablePath, parsePermissions, parseRepositories, readAppConfig, writeAuthorFile,
 } from "./gh-broker.mjs";
 import { parseCredentialRequest } from "./gh-broker-client.mjs";
 
@@ -124,6 +124,35 @@ test("token source: asks for the listed repositories and the three permissions o
   assert.deepEqual(PERMISSIONS, { contents: "write", pull_requests: "write", metadata: "read" });
   assert.equal(call.init.headers["x-github-api-version"], "2022-11-28");
   assert.equal(call.init.redirect, "error");
+});
+
+test("parsePermissions: default, lower levels only, metadata always read; a bad entry is an error", () => {
+  assert.deepEqual(parsePermissions(undefined), PERMISSIONS);
+  assert.deepEqual(parsePermissions(" "), PERMISSIONS);
+  assert.notEqual(parsePermissions(""), PERMISSIONS);
+  assert.deepEqual(parsePermissions("contents=read, pull_requests=write"), { contents: "read", pull_requests: "write", metadata: "read" });
+  assert.deepEqual(parsePermissions("pull_requests=read"), { pull_requests: "read", metadata: "read" });
+  assert.deepEqual(parsePermissions("contents=write,pull_requests=write,metadata=read"), PERMISSIONS);
+  for (const bad of ["contents=admin", "metadata=write", "workflows=write", "administration=read", "contents", "contents=read,contents=write", "Contents=read", "contents = read=write"]) {
+    assert.throws(() => parsePermissions(bad), BrokerError, bad);
+  }
+});
+
+test("token source: asks for and accepts only the configured permissions", async () => {
+  const wanted = parsePermissions("contents=read,pull_requests=write");
+  const { impl, calls } = fakeGitHub();
+  const token = createTokenSource({ readConfig: () => APP, repositories: REPOS, permissions: wanted, fetchImpl: impl, logger: () => {} });
+  assert.equal((await token()).token, `${MINTED}-1`);
+  assert.deepEqual(JSON.parse(mints(calls)[0].init.body).permissions, { contents: "read", pull_requests: "write", metadata: "read" });
+  // GitHub granting the default (contents write) to a broker that asked for read is refused.
+  const { impl: wider } = fakeGitHub({
+    mint: () => json(201, {
+      token: MINTED, expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      permissions: PERMISSIONS, repositories: [{ name: "skrap" }],
+    }),
+  });
+  const refused = createTokenSource({ readConfig: () => APP, repositories: REPOS, permissions: wanted, fetchImpl: wider, logger: () => {} });
+  await assert.rejects(refused(), /permission outside the list \(contents\)/);
 });
 
 test("token source: caches until 5 minutes before expiry, then mints again", async () => {

@@ -2,7 +2,8 @@
 // sidecar in the runner pod, as its own UID, and it is the only container
 // that mounts the GitHub App's private key. It mints installation tokens for
 // a fixed list of repositories, with contents write, pull_requests write and
-// metadata read, and keeps each token until 5 minutes before it expires.
+// metadata read (GH_BROKER_PERMISSIONS can lower contents and pull_requests
+// to read), and keeps each token until 5 minutes before it expires.
 //
 // It serves Paperclip's launcher contract (Paperclip 2026.1117.0,
 // packages/adapter-utils/src/github-launcher.ts:100-150). The git and gh
@@ -33,9 +34,17 @@ export const CREDENTIALS_PATH = "/runtime-tools/github/credentials";
 export const GITHUB_API = "https://api.github.com";
 export const API_VERSION = "2022-11-28";
 export const USER_AGENT = "paperclip-gh-broker";
-// The only permissions a token gets. GitHub refuses a request for more than
-// the App has, and a token never gets more than it asks for.
+// The permissions a token gets by default, and the most it can get. GitHub
+// refuses a request for more than the App has, and a token never gets more
+// than it asks for.
 export const PERMISSIONS = Object.freeze({ contents: "write", pull_requests: "write", metadata: "read" });
+// The levels that GH_BROKER_PERMISSIONS may set for each permission. No
+// other permission can be asked for, and metadata stays read.
+export const PERMISSION_LEVELS = Object.freeze({
+  contents: Object.freeze(["read", "write"]),
+  pull_requests: Object.freeze(["read", "write"]),
+  metadata: Object.freeze(["read"]),
+});
 // A token is used until this long before it expires.
 export const REFRESH_MARGIN_MS = 5 * 60_000;
 // A failed mint is not tried again for this long, so that a fault at GitHub
@@ -84,6 +93,35 @@ export function parseRepositories(text) {
     }
   }
   return [...new Set(names)];
+}
+
+/**
+ * The permissions from GH_BROKER_PERMISSIONS: a comma list of name=level,
+ * for example "contents=read,pull_requests=write" for an App that may not
+ * write contents (DIL-1095: winston-reviewer). Unset or empty gives
+ * PERMISSIONS. A permission that the list leaves out is not asked for,
+ * except metadata, which GitHub always grants as read. An unknown name, a
+ * level outside PERMISSION_LEVELS or a name given twice is an error, so that
+ * a typo never changes the scope unseen.
+ */
+export function parsePermissions(text) {
+  const items = (text ?? "").split(",").map((n) => n.trim()).filter(Boolean);
+  if (!items.length) return { ...PERMISSIONS };
+  const permissions = {};
+  for (const item of items) {
+    const match = item.match(/^([a-z_]{1,50})=([a-z]{1,10})$/);
+    const [name, level] = match ? [match[1], match[2]] : [];
+    if (!match || !Object.hasOwn(PERMISSION_LEVELS, name)) {
+      throw new BrokerError(`GH_BROKER_PERMISSIONS: "${item.slice(0, 60)}" is not one of ${Object.keys(PERMISSION_LEVELS).join(", ")} with =level`);
+    }
+    if (!PERMISSION_LEVELS[name].includes(level)) {
+      throw new BrokerError(`GH_BROKER_PERMISSIONS: ${name} may be only ${PERMISSION_LEVELS[name].join(" or ")}`);
+    }
+    if (Object.hasOwn(permissions, name)) throw new BrokerError(`GH_BROKER_PERMISSIONS: ${name} is given twice`);
+    permissions[name] = level;
+  }
+  permissions.metadata = "read";
+  return permissions;
 }
 
 const base64url = (value) => Buffer.from(value).toString("base64url");
@@ -139,11 +177,11 @@ async function githubFault(response, what) {
 }
 
 /**
- * Mints installation tokens for `repositories`, one mint at a time, and
- * keeps each until REFRESH_MARGIN_MS before it expires.
+ * Mints installation tokens for `repositories` with `permissions`, one mint
+ * at a time, and keeps each until REFRESH_MARGIN_MS before it expires.
  */
 export function createTokenSource({
-  readConfig, repositories, fetchImpl = fetch, now = Date.now, logger = defaultLogger,
+  readConfig, repositories, permissions: wantedPermissions = PERMISSIONS, fetchImpl = fetch, now = Date.now, logger = defaultLogger,
 }) {
   let cached = null;
   let failure = null;
@@ -154,7 +192,7 @@ export function createTokenSource({
     const response = await fetchImpl(`${GITHUB_API}/app/installations/${config.installationId}/access_tokens`, {
       method: "POST",
       headers: { ...githubHeaders(`Bearer ${appJwt({ ...config, now: now() })}`), "content-type": "application/json" },
-      body: JSON.stringify({ repositories, permissions: PERMISSIONS }),
+      body: JSON.stringify({ repositories, permissions: wantedPermissions }),
       redirect: "error",
       signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     });
@@ -176,7 +214,7 @@ export function createTokenSource({
     if (extra.length) throw new BrokerError(`token mint: GitHub granted repositories outside the list (${extra.length})`);
     const permissions = body.permissions ?? {};
     for (const [name, level] of Object.entries(permissions)) {
-      if (!Object.hasOwn(PERMISSIONS, name) || level !== PERMISSIONS[name]) {
+      if (!Object.hasOwn(wantedPermissions, name) || level !== wantedPermissions[name]) {
         throw new BrokerError(`token mint: GitHub granted a permission outside the list (${String(name).slice(0, 50)})`);
       }
     }
@@ -451,13 +489,20 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const secretDir = env.GH_BROKER_SECRET_DIR ?? DEFAULT_SECRET_DIR;
   const authorFile = env.GH_BROKER_AUTHOR_FILE ?? "";
   let repositories = [];
+  let permissions = PERMISSIONS;
   let configError = null;
-  try { repositories = parseRepositories(env.GH_BROKER_REPOSITORIES); } catch (error) { configError = error; }
+  try {
+    repositories = parseRepositories(env.GH_BROKER_REPOSITORIES);
+    permissions = parsePermissions(env.GH_BROKER_PERMISSIONS);
+  } catch (error) { configError = error; }
   if (configError) defaultLogger(configError.message);
-  else defaultLogger(`repositories: ${repositories.join(", ") || "(none)"}`);
+  else {
+    defaultLogger(`repositories: ${repositories.join(", ") || "(none)"}`);
+    defaultLogger(`permissions: ${Object.entries(permissions).map(([name, level]) => `${name}=${level}`).join(", ")}`);
+  }
   if (!env.HTTPS_PROXY && !env.https_proxy) defaultLogger("no HTTPS_PROXY: GitHub is called directly");
   const readConfig = () => readAppConfig(secretDir);
-  const token = createTokenSource({ readConfig, repositories });
+  const token = createTokenSource({ readConfig, repositories, permissions });
   const author = createIdentitySource({
     name: env.GH_BROKER_GIT_NAME, email: env.GH_BROKER_GIT_EMAIL, readConfig, token,
     onIdentity: authorFile ? (identity) => writeAuthorFile(authorFile, identity) : undefined,

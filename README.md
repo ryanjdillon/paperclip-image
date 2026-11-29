@@ -320,6 +320,15 @@ The runner itself:
     `pull_requests: write` and `metadata: read`. An invalid name, or an
     empty list, gives no token. The broker refuses a token that GitHub
     grants for more repositories or permissions.
+  - `GH_BROKER_PERMISSIONS` (optional): a comma list of `name=level` that
+    replaces the default permissions, for an App that has less (DIL-1095:
+    `winston-reviewer` has `contents: read`, so its runner sets
+    `contents=read,pull_requests=write`). Only `contents` and
+    `pull_requests` (`read` or `write`) and `metadata` (`read`) are
+    allowed. A permission that the list leaves out is not asked for;
+    `metadata=read` is always asked for. GitHub refuses the whole request
+    when it asks for more than the App has, so set this to the App's
+    permissions or lower. An invalid entry gives no token.
   - The broker keeps a token until 5 minutes before it expires (GitHub
     gives one hour). After a failed mint it waits 10 s before it tries
     again. Its calls to GitHub time out after 8 s, so a run gets a reason
