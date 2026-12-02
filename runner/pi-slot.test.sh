@@ -1,13 +1,20 @@
 #!/bin/sh
-# Build-time tests for the argument changes in pi-slot.sh (DIL-994). The
-# Dockerfile runs this with the wrapper's real pi replaced by a stub that
-# prints each argument as [arg], one line per run:
-#   pi-slot.test.sh <wrapper> <extension path>
+# Build-time tests for the argument changes in pi-slot.sh (DIL-994,
+# DIL-1089). The Dockerfile runs this with the wrapper's real pi replaced by
+# a stub that prints each argument as [arg], one line per run:
+#   pi-slot.test.sh <wrapper> <web-search extension> <mcp extension>
 set -eu
 
 wrapper=$1
-ext=$2
+ws=$2
+mcp=$3
 fail=0
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# No mcp.json for the web_search tests.
+PI_MCP_CONFIG=$tmp/absent.json
+export PI_MCP_CONFIG
+unset PAPERCLIP_AGENT_ID
 
 check() {
   want=$1
@@ -19,7 +26,7 @@ check() {
   fi
 }
 
-e="[-e][$ext]"
+e="[-e][$ws][-e][$mcp]"
 
 # Paperclip's pi_local run and its environment test.
 check "$e[--mode][json][-p][--tools][read,bash,edit,write,grep,find,ls,web_search][do it]" \
@@ -55,6 +62,42 @@ check "$e[--version]" --version
 check "$e[--help]" --help
 # No arguments: unchanged.
 check ""
+
+# MCP tools (DIL-1089): the names of each server in mcp.json that allows
+# PAPERCLIP_AGENT_ID, as `<server>__<tool>` with `-` as `_`.
+cat >"$tmp/mcp.json" <<'EOF'
+{"servers": [
+  {"name": "cad-build123d", "url": "http://gw/cad-build123d", "tools": ["render_view", "execute"],
+   "agents": {"agent-a": "Mechanical Design Engineer", "agent-b": "Design Reviewer"}},
+  {"name": "listed", "url": "http://gw/l", "tools": ["x"], "agents": ["agent-b"]},
+  {"name": "open", "url": "http://gw/o", "tools": ["y-z"]},
+  {"name": "Bad Name", "url": "http://gw/b", "tools": ["q"]},
+  {"name": "badtool", "url": "http://gw/t", "tools": ["a b", 7, "ok"]},
+  {"name": "badagents", "url": "http://gw/a", "tools": ["n"], "agents": "agent-a"}
+]}
+EOF
+PI_MCP_CONFIG=$tmp/mcp.json
+cad="cad_build123d__render_view,cad_build123d__execute"
+PAPERCLIP_AGENT_ID=agent-a
+export PAPERCLIP_AGENT_ID
+check "$e[-p][--tools][read,web_search,$cad,open__y_z,badtool__ok][x]" -p --tools read x
+PAPERCLIP_AGENT_ID=agent-b
+check "$e[--tools][read,web_search,$cad,listed__x,open__y_z,badtool__ok]" --tools read
+# A name already on the list is not added again.
+check "$e[--tools][listed__x,read,web_search,$cad,open__y_z,badtool__ok]" --tools listed__x,read
+PAPERCLIP_AGENT_ID=other
+check "$e[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
+PAPERCLIP_AGENT_ID=
+check "$e[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
+unset PAPERCLIP_AGENT_ID
+check "$e[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
+# --no-tools: unchanged.
+check "[--no-tools][--tools][read]" --no-tools --tools read
+# A file that is not valid JSON gives no MCP names (mcp.ts warns).
+echo '{ not json' >"$tmp/bad.json"
+PI_MCP_CONFIG=$tmp/bad.json
+check "$e[--tools][read,web_search]" --tools read
+PI_MCP_CONFIG=$tmp/absent.json
 
 if [ "$fail" -ne 0 ]; then
   exit 1

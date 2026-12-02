@@ -218,6 +218,102 @@ The runner itself:
     through the wrapper to check that `web_search` is an active tool.
     `runner/pi-slot.test.sh` tests the wrapper's argument changes with a stub
     in place of the real pi.
+- pi agents get MCP tools (DIL-1089, `runner/pi-extensions/mcp.ts`,
+  installed root-owned at `/opt/pi-extensions/mcp.ts`). The extension reads
+  a list of MCP servers from `/etc/paperclip-runner/pi/mcp.json` (the pi
+  mount). For each server that allows the run's agent, it connects, lists
+  the tools, and registers each tool on the server's `tools` list as a pi
+  tool `<server>__<tool>`, with `-` changed to `_` (for example
+  `cad_build123d__render_view`). A call goes to the server. The result comes
+  back as text and images.
+  - Without `mcp.json`, the extension registers nothing and logs nothing.
+  - The client is in the extension: MCP Streamable HTTP (`initialize`, the
+    `Mcp-Session-Id` header, `notifications/initialized`, `tools/list`,
+    `tools/call`), with JSON or SSE answers. It has no dependency and does
+    not use `npx mcp-remote`: the npm registry is reachable only through the
+    egress proxy. Each pi process opens one MCP session and ends it (HTTP
+    `DELETE`) when pi stops. When the server no longer knows the session
+    (HTTP 404), the extension opens a new one and sends the call again, once.
+  - The Envoy AI Gateway MCP proxy prefixes each tool name with its backend
+    name (`cad-build123d__execute`). The extension removes the part up to
+    the first `__` before it compares a name with the `tools` list.
+  - `mcp.json` format:
+
+    ```json
+    {
+      "servers": [
+        {
+          "name": "cad-build123d",
+          "url": "http://ai-gateway-external.envoy-gateway-system.svc.cluster.local/cad-build123d",
+          "auth": { "keyFile": "/run/secrets/ai-gateway/key" },
+          "tools": ["execute", "render_view", "measure"],
+          "agents": { "170387a0-1185-4576-9935-0aded07755d6": "Mechanical Design Engineer" },
+          "callTimeoutSec": 180
+        }
+      ]
+    }
+    ```
+
+    | Key | Required | Meaning |
+    |---|---|---|
+    | `name` | yes | `[a-z0-9][a-z0-9-]*`, at most 32 characters, unique. The first part of each pi tool name |
+    | `url` | yes | The server's MCP endpoint, `http` or `https`, with no user name or password |
+    | `auth.keyFile` | no | An absolute path. The extension reads the key from this file and sends it in a header. Without `auth`, it sends no key |
+    | `auth.header` | no | The header name. Default `Authorization` |
+    | `auth.prefix` | no | The text before the key. Default `Bearer ` for `Authorization`, else empty |
+    | `tools` | yes | The tool names, without the gateway prefix. Only these tools are registered. Each pi tool name must be at most 64 characters |
+    | `agents` | no | Paperclip agent ids, as a list or as the keys of an object (the values are labels for people). Without `agents`, every agent gets the tools |
+    | `callTimeoutSec` | no | The most time for one call, 1 to 900. Default 180 |
+
+  - Why `tools` is required: pi drops each registered tool that is not on
+    the `--tools` allowlist (`_refreshToolRegistry` in pi 0.74's
+    `dist/core/agent-session.js`). The wrapper must add the names before pi
+    starts, so it reads them from `mcp.json` with jq (`mcp_tools` in
+    `runner/pi-slot.sh`). It adds the names of each server that allows the
+    agent, after `web_search`. A name for a tool that the extension does not
+    register (the server is down, or has no such tool) has no effect.
+  - Which agent: Paperclip sets `PAPERCLIP_AGENT_ID` for every run
+    (`buildPaperclipEnv`, `packages/adapter-utils/src/server-utils.ts:3296`
+    in 2026.1117.0, used by the pi_local adapter's `execute.ts:285`). An
+    agent's env config cannot replace a `PAPERCLIP_*` variable that
+    Paperclip sets (`refreshPaperclipWorkspaceEnvForExecution`,
+    `server-utils.ts:3517`). Paperclip finds an existing agent by name, so
+    the id stays the same through a company import (paperclip-company
+    README, "Conventions"). Without `PAPERCLIP_AGENT_ID` (for example
+    Paperclip's environment test), a server with `agents` gives no tools,
+    and the extension sends it no request.
+  - The `agents` list is not a security boundary. All runs share one UID
+    and can read the gateway key, and the runner's egress allows the
+    gateway. A run can call the server directly. The list keeps the tools
+    out of the other agents' context; the gateway's policy decides access.
+  - Faults: a bad `mcp.json`, a bad server entry, a key file that cannot be
+    read, an HTTP error, or no answer in 10 s at load gives no tools from
+    that server. The extension writes one short line to stderr, for example
+    `pi-mcp: server cad-build123d: HTTP 401; no tools from it`, and the run
+    continues. A tool in `tools` that the server does not have gets a
+    warning too. A warning never holds the key, a request or a response
+    body.
+  - Results: text is limited to 50000 characters. An image goes to pi with
+    a text note (`[image image/png, 6 KB]`). pi gives the image to a model
+    that reads images, and a placeholder to a text-only model
+    (`dist/providers/transform-messages.js` in pi-ai 0.74). An image over
+    8 MiB of base64 is left out, with a note. A result with `isError`, a
+    JSON-RPC error, an HTTP error or a timeout is an error result with a
+    short reason.
+  - Changes: the kubelet updates the pi mount in place, and the extension
+    and the wrapper read `mcp.json` at every pi start. So an edit to
+    `mcp.json` reaches the next pi run with no restart. A new image restarts
+    the runner pods (`agent-runner` and `agent-runner-review`), which stops
+    the runs on them. Bump the digest when no run is active.
+  - The build tests it (`runner/pi-extensions/mcp.test.mjs`): through pi's
+    own loader against stub MCP servers in the form of the gateway (session
+    ids, prefixed names, SSE). The tests cover no `mcp.json`, the allowed
+    tools and their schemas (also through pi's own argument check), calls
+    with text and images, tool errors, an expired session, the call timeout
+    and cancel, an agent that a server does not allow, a server that is
+    down, fails, hangs or refuses the key, bad config, and the key in no log
+    line. The last test starts pi through the wrapper and reads the active
+    tools. `runner/pi-slot.test.sh` tests the names that the wrapper adds.
 - Every agent has a `web-fetch` command (`runner/web-fetch`, installed
   root-owned at `/usr/local/bin/web-fetch`). It reads one web page through
   the cluster's web-fetch service

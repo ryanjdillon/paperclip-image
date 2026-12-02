@@ -107,31 +107,39 @@ RUN real=$(readlink -f /usr/local/bin/pi) \
  && ! grep -q @PI_REAL@ /usr/local/bin/pi \
  && pi --version \
  && rm -rf /tmp/pi-slots /root/.pi
-# web_search, the image's own pi extension (DIL-994): web search through the
-# cluster's SearXNG. Root-owned and read-only to the agent user. The wrapper
-# (pi-slot.sh) loads it with `-e` and adds it to Paperclip's `--tools` list.
+# The image's own pi extensions, root-owned and read-only to the agent user.
+# The wrapper (pi-slot.sh) loads them with `-e` and adds their tools to
+# Paperclip's `--tools` list.
+# - web_search (DIL-994): web search through the cluster's SearXNG.
+# - mcp.ts (DIL-1089): tools of the MCP servers in the deployment's
+#   /etc/paperclip-runner/pi/mcp.json, for the agents that each server
+#   allows. Its own Streamable HTTP client, with no dependency.
 # The tests run here: CI only builds this image, so a failed test fails the
-# build. They load it through pi's own loader, run it against a stub SearXNG
-# (format, caps, errors, abort and timeout), and start pi through the wrapper
-# offline to check that web_search is an active tool. pi-slot.test.sh tests
-# the wrapper's argument changes on a copy of the installed wrapper whose real
-# pi is a stub that prints its arguments. COPY --chmod also gives the new
-# directory mode 644, so the RUN sets it to 755.
-COPY --chown=0:0 --chmod=644 pi-extensions/web-search.ts /opt/pi-extensions/web-search.ts
-COPY pi-extensions/web-search.test.mjs pi-slot.test.sh /tmp/web-search-test/
+# build. They load each extension through pi's own loader and run it against
+# stubs (a SearXNG; MCP servers that answer, fail, hang or refuse the key),
+# and start pi through the wrapper offline to check the active tools.
+# pi-slot.test.sh tests the wrapper's argument changes on a copy of the
+# installed wrapper whose real pi is a stub that prints its arguments.
+# COPY --chmod also gives the new directory mode 644, so the RUN sets it to
+# 755.
+COPY --chown=0:0 --chmod=644 pi-extensions/web-search.ts pi-extensions/mcp.ts /opt/pi-extensions/
+COPY pi-extensions/web-search.test.mjs pi-extensions/mcp.test.mjs pi-slot.test.sh /tmp/pi-ext-test/
 RUN chmod 755 /opt/pi-extensions \
- && test "$(stat -c '%a %U %G' /opt/pi-extensions /opt/pi-extensions/web-search.ts)" = "$(printf '755 root root\n644 root root')" \
- && cd /tmp/web-search-test \
+ && test "$(stat -c '%a %U %G' /opt/pi-extensions /opt/pi-extensions/web-search.ts /opt/pi-extensions/mcp.ts)" = "$(printf '755 root root\n644 root root\n644 root root')" \
+ && cd /tmp/pi-ext-test \
  && printf '#!/bin/sh\nfor a do printf "[%%s]" "$a"; done\necho\n' >argv-stub \
- && sed "s|^real=.*|real=/tmp/web-search-test/argv-stub|" /usr/local/bin/pi >pi-under-test \
+ && sed "s|^real=.*|real=/tmp/pi-ext-test/argv-stub|" /usr/local/bin/pi >pi-under-test \
  && chmod 755 argv-stub pi-under-test \
- && grep -qx 'real=/tmp/web-search-test/argv-stub' pi-under-test \
- && sh pi-slot.test.sh ./pi-under-test /opt/pi-extensions/web-search.ts \
+ && grep -qx 'real=/tmp/pi-ext-test/argv-stub' pi-under-test \
+ && sh pi-slot.test.sh ./pi-under-test /opt/pi-extensions/web-search.ts /opt/pi-extensions/mcp.ts \
  && PI_PACKAGE_DIR="$(npm root -g)/@earendil-works/pi-coding-agent" \
     WEB_SEARCH_EXTENSION=/opt/pi-extensions/web-search.ts \
     node --test web-search.test.mjs \
+ && PI_PACKAGE_DIR="$(npm root -g)/@earendil-works/pi-coding-agent" \
+    MCP_EXTENSION=/opt/pi-extensions/mcp.ts \
+    node --test mcp.test.mjs \
  && cd / \
- && rm -rf /tmp/web-search-test /tmp/pi-slots /root/.pi
+ && rm -rf /tmp/pi-ext-test /tmp/pi-slots /root/.pi
 # web-fetch (DIL-994): reads one web page through the cluster's web-fetch
 # service and prints it as Markdown. It is a command, not a pi tool, so pi
 # agents (bash) and Claude Code agents (Bash) use the same one. Root-owned and

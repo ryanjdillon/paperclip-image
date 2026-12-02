@@ -15,13 +15,14 @@ set -eu
 
 real=@PI_REAL@
 
-# The image's own pi extensions (web_search, DIL-994). Paperclip's pi_local
-# adapter starts pi with `--tools read,bash,edit,write,grep,find,ls`, an
-# allowlist that also applies to extension tools, and it can point
-# PI_CODING_AGENT_DIR at its own directory, so neither auto-discovery nor a
-# tool that is not on the list reaches a run. So, for an agent run (the
-# first argument is an option, not a subcommand such as `install`), add
-# `-e <extension>` and add web_search to each `--tools`/`-t` list.
+# The image's own pi extensions: web_search (DIL-994) and the MCP tools
+# (mcp.ts, DIL-1089). Paperclip's pi_local adapter starts pi with
+# `--tools read,bash,edit,write,grep,find,ls`, an allowlist that also applies
+# to extension tools, and it can point PI_CODING_AGENT_DIR at its own
+# directory, so neither auto-discovery nor a tool that is not on the list
+# reaches a run. So, for an agent run (the first argument is an option, not
+# a subcommand such as `install`), add `-e <extension>` for each extension
+# and add the extension tools to each `--tools`/`-t` list.
 #
 # The flags, from pi 0.74's dist/cli/args.js: `--tools`/`-t` take the next
 # argument as the list (:74); `--no-tools`/`-nt` (:68) and
@@ -32,7 +33,33 @@ real=@PI_REAL@
 # The arguments stay as they are with `--no-extensions` or `--no-tools`. An
 # empty list (`--tools ""`) stays empty. The wrapper stops reading options at
 # `--`; the arguments after it pass through unchanged.
-ext=/opt/pi-extensions/web-search.ts
+ws_ext=/opt/pi-extensions/web-search.ts
+mcp_ext=/opt/pi-extensions/mcp.ts
+mcp_conf=${PI_MCP_CONFIG:-/etc/paperclip-runner/pi/mcp.json}
+
+# The MCP tool names for this agent, as mcp.ts registers them:
+# `<server>__<tool>` with `-` as `_`, from each server in mcp.json that
+# allows PAPERCLIP_AGENT_ID (or every agent). mcp.ts makes the same names;
+# keep the two in step. A name that mcp.ts does not register (the server is
+# down, or has no such tool) does nothing on the list. A bad file gives no
+# names; mcp.ts says why.
+mcp_tools() {
+  [ -r "$mcp_conf" ] || return 0
+  jq -r --arg id "${PAPERCLIP_AGENT_ID:-}" '
+    .servers[]?
+    | select(type == "object")
+    | select((.name | type) == "string" and (.name | test("^[a-z0-9][a-z0-9-]{0,31}$")))
+    | select(.agents == null
+        or ((.agents | if type == "array" then . elif type == "object" then keys else [] end)
+            | index($id) != null and $id != ""))
+    | .name as $s
+    | (.tools // [])[]?
+    | select(type == "string" and test("^[A-Za-z0-9_-]{1,64}$"))
+    | "\($s)__\(.)" | gsub("-"; "_")
+    | select(length <= 64)
+  ' "$mcp_conf" 2>/dev/null | tr '\n' ' ' || :
+}
+
 case "${1:-}" in
   -*)
     add=1
@@ -42,25 +69,43 @@ case "${1:-}" in
         --no-extensions | -ne | --no-tools | -nt) add=0 ;;
       esac
     done
-    if [ "$add" = 1 ] && [ -r "$ext" ]; then
+    exts=
+    extra=
+    if [ "$add" = 1 ]; then
+      if [ -r "$ws_ext" ]; then
+        exts=$ws_ext
+        extra=web_search
+      fi
+      if [ -r "$mcp_ext" ]; then
+        exts="$exts $mcp_ext"
+        extra="$extra $(mcp_tools)"
+      fi
+    fi
+    if [ -n "$exts" ]; then
       tools_next=0
       first=1
       rest=0
       for a do
         if [ "$first" = 1 ]; then
-          set -- -e "$ext"
+          set --
+          for e in $exts; do
+            set -- "$@" -e "$e"
+          done
           first=0
         fi
         if [ "$rest" = 1 ]; then
           :
         elif [ "$tools_next" = 1 ]; then
-          # A list with at least one name, without web_search.
+          # A list with at least one name gets each extension tool that it
+          # does not have yet.
           case "$a" in
             *[!,[:space:]]*)
-              case ",$a," in
-                *,web_search,*) ;;
-                *) a="$a,web_search" ;;
-              esac
+              for t in $extra; do
+                case ",$a," in
+                  *,"$t",*) ;;
+                  *) a="$a,$t" ;;
+                esac
+              done
               ;;
           esac
           tools_next=0
