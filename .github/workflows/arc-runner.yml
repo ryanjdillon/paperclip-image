@@ -30,7 +30,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: ryanjdillon/workflows/.github/workflows/docker-build-push.yml@ebb73dbf81f54d7bf8ddb23e5b8e0783e7926acd # v1.2.2
+    uses: ryanjdillon/workflows/.github/workflows/docker-build-push.yml@0ae2525b9076d339c9d0d24fc8af69b1c703ad07 # v1.5.2
     with:
       image: ryanjdillon/arc-runner
       context: arc-runner
