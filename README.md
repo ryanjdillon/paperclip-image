@@ -224,8 +224,8 @@ The runner itself:
   mount). For each server that allows the run's agent, it connects, lists
   the tools, and registers each tool on the server's `tools` list as a pi
   tool `<server>__<tool>`, with `-` changed to `_` (for example
-  `cad_build123d__render_view`). A call goes to the server. The result comes
-  back as text and images.
+  `cad_build123d_paperclip__render_view`). A call goes to the server. The
+  result comes back as text and images.
   - Without `mcp.json`, the extension registers nothing and logs nothing.
   - The client is in the extension: MCP Streamable HTTP (`initialize`, the
     `Mcp-Session-Id` header, `notifications/initialized`, `tools/list`,
@@ -234,17 +234,21 @@ The runner itself:
     egress proxy. Each pi process opens one MCP session and ends it (HTTP
     `DELETE`) when pi stops. When the server no longer knows the session
     (HTTP 404), the extension opens a new one and sends the call again, once.
-  - The Envoy AI Gateway MCP proxy prefixes each tool name with its backend
-    name (`cad-build123d__execute`). The extension removes the part up to
-    the first `__` before it compares a name with the `tools` list.
+  - The Envoy AI Gateway MCP proxy prefixes each tool name with the route
+    name (`cad-build123d-paperclip__execute`). The extension removes the
+    part up to the first `__` before it compares a name with the `tools`
+    list. The pi name then has the config's server name in front. Name the
+    server as the route, so that the pi name shows the same name. A long
+    server name leaves less room: the pi name must be at most 64 characters
+    (`cad_build123d_paperclip__analyze_printability` has 45).
   - `mcp.json` format:
 
     ```json
     {
       "servers": [
         {
-          "name": "cad-build123d",
-          "url": "http://ai-gateway-external.envoy-gateway-system.svc.cluster.local/cad-build123d",
+          "name": "cad-build123d-paperclip",
+          "url": "http://ai-gateway-external.envoy-gateway-system.svc.cluster.local/cad-build123d-paperclip",
           "auth": { "keyFile": "/run/secrets/ai-gateway/key" },
           "tools": ["execute", "render_view", "measure"],
           "agents": { "170387a0-1185-4576-9935-0aded07755d6": "Mechanical Design Engineer" },
@@ -288,10 +292,10 @@ The runner itself:
     out of the other agents' context; the gateway's policy decides access.
   - Faults: a bad `mcp.json`, a bad server entry, a key file that cannot be
     read, an HTTP error, or no answer in 10 s at load gives no tools from
-    that server. The extension writes one short line to stderr, for example
-    `pi-mcp: server cad-build123d: HTTP 401; no tools from it`, and the run
-    continues. A tool in `tools` that the server does not have gets a
-    warning too. A warning never holds the key, a request or a response
+    that server. The extension writes one short line to stderr, for
+    example `pi-mcp: server cad-build123d-paperclip: HTTP 401; no tools
+    from it`, and the run continues. A tool in `tools` that the server does
+    not have gets a warning too. A warning never holds the key, a request or a response
     body.
   - Results: text is limited to 50000 characters. An image goes to pi with
     a text note (`[image image/png, 6 KB]`). pi gives the image to a model
