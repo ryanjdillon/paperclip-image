@@ -41,8 +41,8 @@ mcp_conf=${PI_MCP_CONFIG:-/etc/paperclip-runner/pi/mcp.json}
 # `<server>__<tool>` with `-` as `_`, from each server in mcp.json that
 # allows PAPERCLIP_AGENT_ID (or every agent). mcp.ts makes the same names;
 # keep the two in step. A name that mcp.ts does not register (the server is
-# down, or has no such tool) does nothing on the list. A bad file gives no
-# names; mcp.ts says why.
+# down, or has no such tool) does nothing on the list. A file that jq cannot
+# read gives no names and one warning.
 mcp_tools() {
   [ -r "$mcp_conf" ] || return 0
   jq -r --arg id "${PAPERCLIP_AGENT_ID:-}" '
@@ -57,7 +57,7 @@ mcp_tools() {
     | select(type == "string" and test("^[A-Za-z0-9_-]{1,64}$"))
     | "\($s)__\(.)" | gsub("-"; "_")
     | select(length <= 64)
-  ' "$mcp_conf" 2>/dev/null | tr '\n' ' ' || :
+  ' "$mcp_conf" 2>/dev/null || echo "pi: $mcp_conf is not valid JSON; no MCP tools" >&2
 }
 
 case "${1:-}" in
@@ -76,9 +76,16 @@ case "${1:-}" in
         exts=$ws_ext
         extra=web_search
       fi
+      # mcp.ts only for an agent that gets MCP tools: pi then does not
+      # compile it for every other run.
       if [ -r "$mcp_ext" ]; then
-        exts="$exts $mcp_ext"
-        extra="$extra $(mcp_tools)"
+        names=$(mcp_tools | tr '\n' ' ')
+        case "$names" in
+          *[!\ ]*)
+            exts="$exts $mcp_ext"
+            extra="$extra $names"
+            ;;
+        esac
       fi
     fi
     if [ -n "$exts" ]; then

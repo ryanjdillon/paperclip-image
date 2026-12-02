@@ -231,16 +231,27 @@ The runner itself:
     `Mcp-Session-Id` header, `notifications/initialized`, `tools/list`,
     `tools/call`), with JSON or SSE answers. It has no dependency and does
     not use `npx mcp-remote`: the npm registry is reachable only through the
-    egress proxy. Each pi process opens one MCP session and ends it (HTTP
-    `DELETE`) when pi stops. When the server no longer knows the session
-    (HTTP 404), the extension opens a new one and sends the call again, once.
-  - The Envoy AI Gateway MCP proxy prefixes each tool name with the route
-    name (`cad-build123d-paperclip__execute`). The extension removes the
-    part up to the first `__` before it compares a name with the `tools`
-    list. The pi name then has the config's server name in front. Name the
+    egress proxy. Each pi process has one MCP session per server, and ends
+    it (HTTP `DELETE`) when pi stops. When the server no longer knows the
+    session (HTTP 404), the extension opens a new one and sends the call
+    again, once. Calls that find the session gone at the same time share one
+    new session. On an SSE answer, the extension reads each event as it
+    arrives, and closes the stream at the response. It does not follow a
+    redirect. It drops `__proto__`, `constructor` and `prototype` keys from
+    every answer.
+  - Tool names: the Envoy AI Gateway MCP proxy prefixes each tool name with
+    the route name (`cad-build123d-paperclip__execute`). The extension
+    accepts a name with no `__`, or a name whose part before the first `__`
+    is the route name (the last segment of `url`) or the server's `name`.
+    It compares the rest with the `tools` list. It leaves out a name with
+    another prefix. The pi name has the server's `name` in front. Name the
     server as the route, so that the pi name shows the same name. A long
     server name leaves less room: the pi name must be at most 64 characters
-    (`cad_build123d_paperclip__analyze_printability` has 45).
+    (`cad_build123d_paperclip__analyze_printability` has 45). When two tools
+    give the same pi name, the first one stays, with a warning.
+  - A tool whose input schema is not an object, or is larger than 32 KiB of
+    JSON, is left out, with a warning. A description that is not a string
+    is not used.
   - `mcp.json` format:
 
     ```json
@@ -275,7 +286,11 @@ The runner itself:
     starts, so it reads them from `mcp.json` with jq (`mcp_tools` in
     `runner/pi-slot.sh`). It adds the names of each server that allows the
     agent, after `web_search`. A name for a tool that the extension does not
-    register (the server is down, or has no such tool) has no effect.
+    register (the server is down, or has no such tool) has no effect. The
+    wrapper loads `mcp.ts` only when the agent gets at least one name, so pi
+    does not compile it for the other runs. When jq cannot read `mcp.json`,
+    the wrapper writes `pi: <path> is not valid JSON; no MCP tools` to
+    stderr.
   - Which agent: Paperclip sets `PAPERCLIP_AGENT_ID` for every run
     (`buildPaperclipEnv`, `packages/adapter-utils/src/server-utils.ts:3296`
     in 2026.1117.0, used by the pi_local adapter's `execute.ts:285`). An
@@ -291,17 +306,23 @@ The runner itself:
     gateway. A run can call the server directly. The list keeps the tools
     out of the other agents' context; the gateway's policy decides access.
   - Faults: a bad `mcp.json`, a bad server entry, a key file that cannot be
-    read, an HTTP error, or no answer in 10 s at load gives no tools from
-    that server. The extension writes one short line to stderr, for
-    example `pi-mcp: server cad-build123d-paperclip: HTTP 401; no tools
+    read, an HTTP error, a redirect, or no answer in 10 s at load gives no
+    tools from that server. The extension writes one short line to stderr,
+    for example `pi-mcp: server cad-build123d-paperclip: HTTP 401; no tools
     from it`, and the run continues. A tool in `tools` that the server does
-    not have gets a warning too. A warning never holds the key, a request or a response
-    body.
+    not have gets a warning too. The servers load in parallel, and pi waits
+    up to about 12 s for each (10 s to connect, 2 s to end a failed
+    session). A warning never holds the key, a request or a response body.
+    It can hold up to 200 characters of a server's error message, with
+    control characters removed. An unexpected error in the extension is a
+    warning too; it never stops pi.
   - Results: text is limited to 50000 characters. An image goes to pi with
     a text note (`[image image/png, 6 KB]`). pi gives the image to a model
     that reads images, and a placeholder to a text-only model
-    (`dist/providers/transform-messages.js` in pi-ai 0.74). An image over
-    8 MiB of base64 is left out, with a note. A result with `isError`, a
+    (`dist/providers/transform-messages.js` in pi-ai 0.74). Only PNG,
+    JPEG, GIF and WebP images with valid base64 data pass, at most 5 MiB of
+    base64 each, and at most 2 images and 8 MiB in one result. Each other
+    image is a note only. A result with `isError`, a
     JSON-RPC error, an HTTP error or a timeout is an error result with a
     short reason.
   - Changes: the kubelet updates the pi mount in place, and the extension
@@ -315,9 +336,14 @@ The runner itself:
     tools and their schemas (also through pi's own argument check), calls
     with text and images, tool errors, an expired session, the call timeout
     and cancel, an agent that a server does not allow, a server that is
-    down, fails, hangs or refuses the key, bad config, and the key in no log
-    line. The last test starts pi through the wrapper and reads the active
-    tools. `runner/pi-slot.test.sh` tests the names that the wrapper adds.
+    down, fails, hangs or refuses the key, bad config, the key in no log
+    line, an SSE stream that stays open, the image limits, name prefixes
+    and duplicates, a repeated cursor, large and hostile schemas, a
+    redirect, parallel calls on an expired session, control characters in
+    a warning, a tool that pi refuses, an error at load, and the shutdown
+    hook. The last test starts pi through the wrapper and reads the active
+    tools. `runner/pi-slot.test.sh` tests the names that the wrapper adds,
+    and when it loads `mcp.ts`.
 - Every agent has a `web-fetch` command (`runner/web-fetch`, installed
   root-owned at `/usr/local/bin/web-fetch`). It reads one web page through
   the cluster's web-fetch service
