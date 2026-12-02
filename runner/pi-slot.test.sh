@@ -3,6 +3,7 @@
 # DIL-1089). The Dockerfile runs this with the wrapper's real pi replaced by
 # a stub that prints each argument as [arg], one line per run:
 #   pi-slot.test.sh <wrapper> <web-search extension> <mcp extension>
+# The wrapper adds the mcp extension only for an agent that gets MCP tools.
 set -eu
 
 wrapper=$1
@@ -26,7 +27,8 @@ check() {
   fi
 }
 
-e="[-e][$ws][-e][$mcp]"
+e="[-e][$ws]"
+em="[-e][$ws][-e][$mcp]"
 
 # Paperclip's pi_local run and its environment test.
 check "$e[--mode][json][-p][--tools][read,bash,edit,write,grep,find,ls,web_search][do it]" \
@@ -80,23 +82,40 @@ PI_MCP_CONFIG=$tmp/mcp.json
 cad="cad_build123d__render_view,cad_build123d__execute"
 PAPERCLIP_AGENT_ID=agent-a
 export PAPERCLIP_AGENT_ID
-check "$e[-p][--tools][read,web_search,$cad,open__y_z,badtool__ok][x]" -p --tools read x
+check "$em[-p][--tools][read,web_search,$cad,open__y_z,badtool__ok][x]" -p --tools read x
 PAPERCLIP_AGENT_ID=agent-b
-check "$e[--tools][read,web_search,$cad,listed__x,open__y_z,badtool__ok]" --tools read
+check "$em[--tools][read,web_search,$cad,listed__x,open__y_z,badtool__ok]" --tools read
 # A name already on the list is not added again.
-check "$e[--tools][listed__x,read,web_search,$cad,open__y_z,badtool__ok]" --tools listed__x,read
+check "$em[--tools][listed__x,read,web_search,$cad,open__y_z,badtool__ok]" --tools listed__x,read
 PAPERCLIP_AGENT_ID=other
-check "$e[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
+check "$em[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
 PAPERCLIP_AGENT_ID=
-check "$e[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
+check "$em[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
 unset PAPERCLIP_AGENT_ID
-check "$e[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
+check "$em[--tools][read,web_search,open__y_z,badtool__ok]" --tools read
 # --no-tools: unchanged.
 check "[--no-tools][--tools][read]" --no-tools --tools read
-# A file that is not valid JSON gives no MCP names (mcp.ts warns).
+# A file that is not valid JSON: no MCP names and no mcp extension, and one
+# warning on stderr.
 echo '{ not json' >"$tmp/bad.json"
 PI_MCP_CONFIG=$tmp/bad.json
 check "$e[--tools][read,web_search]" --tools read
+err=$("$wrapper" --tools read 2>&1 >/dev/null)
+if [ "$err" != "pi: $tmp/bad.json is not valid JSON; no MCP tools" ]; then
+  printf 'FAIL: bad mcp.json warning\n  got  %s\n' "$err" >&2
+  fail=1
+fi
+# An agent that no server allows: no mcp extension.
+cat >"$tmp/only.json" <<'EOF'
+{"servers": [{"name": "cad", "url": "http://gw/cad", "tools": ["x"], "agents": ["agent-a"]}]}
+EOF
+PI_MCP_CONFIG=$tmp/only.json
+PAPERCLIP_AGENT_ID=agent-b
+export PAPERCLIP_AGENT_ID
+check "$e[--tools][read,web_search]" --tools read
+PAPERCLIP_AGENT_ID=agent-a
+check "$em[--tools][read,web_search,cad__x]" --tools read
+unset PAPERCLIP_AGENT_ID
 PI_MCP_CONFIG=$tmp/absent.json
 
 if [ "$fail" -ne 0 ]; then
