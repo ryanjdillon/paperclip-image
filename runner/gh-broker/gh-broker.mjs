@@ -3,8 +3,8 @@
 // that mounts the GitHub App's private key. It mints installation tokens for
 // a fixed list of repositories, with contents write, pull_requests write and
 // metadata read by default (GH_BROKER_PERMISSIONS can lower contents and
-// pull_requests to read, or leave them out), and keeps each token until 5
-// minutes before it expires.
+// pull_requests to read, leave them out, or add the CI scopes of
+// PERMISSION_LEVELS), and keeps each token until 5 minutes before it expires.
 //
 // It serves Paperclip's launcher contract (Paperclip 2026.1117.0,
 // packages/adapter-utils/src/github-launcher.ts:100-150). The git and gh
@@ -35,15 +35,20 @@ export const CREDENTIALS_PATH = "/runtime-tools/github/credentials";
 export const GITHUB_API = "https://api.github.com";
 export const API_VERSION = "2022-11-28";
 export const USER_AGENT = "paperclip-gh-broker";
-// The permissions a token gets by default, and the most it can get. GitHub
-// refuses a request for more than the App has, and a token never gets more
-// than it asks for.
+// The permissions a token gets by default. GitHub refuses a request for more
+// than the App has, and a token never gets more than it asks for.
 export const PERMISSIONS = Object.freeze({ contents: "write", pull_requests: "write", metadata: "read" });
 // The levels that GH_BROKER_PERMISSIONS may set for each permission. No
-// other permission can be asked for, and metadata stays read.
+// other permission can be asked for, and metadata stays read. The CI scopes
+// are not in the default, because an App without them would get no token
+// (DIL-1107): statuses (a reviewer's verdict as a commit status), and checks
+// and actions, read only, so that an agent can read its PR's CI results.
 export const PERMISSION_LEVELS = Object.freeze({
   contents: Object.freeze(["read", "write"]),
   pull_requests: Object.freeze(["read", "write"]),
+  statuses: Object.freeze(["read", "write"]),
+  checks: Object.freeze(["read"]),
+  actions: Object.freeze(["read"]),
   metadata: Object.freeze(["read"]),
 });
 // A token is used until this long before it expires.

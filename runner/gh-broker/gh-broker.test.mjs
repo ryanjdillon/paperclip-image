@@ -126,7 +126,7 @@ test("token source: asks for the listed repositories and the three permissions o
   assert.equal(call.init.redirect, "error");
 });
 
-test("parsePermissions: default, lower levels only, metadata always read; a bad entry is an error", () => {
+test("parsePermissions: default, allowed levels only, metadata always read; a bad entry is an error", () => {
   assert.deepEqual(parsePermissions(undefined), PERMISSIONS);
   assert.deepEqual(parsePermissions(" "), PERMISSIONS);
   assert.ok(!Object.isFrozen(parsePermissions("")));
@@ -134,7 +134,11 @@ test("parsePermissions: default, lower levels only, metadata always read; a bad 
   assert.deepEqual(parsePermissions("contents=read, pull_requests=write"), { contents: "read", pull_requests: "write", metadata: "read" });
   assert.deepEqual(parsePermissions("pull_requests=read"), { pull_requests: "read", metadata: "read" });
   assert.deepEqual(parsePermissions("contents=write,pull_requests=write,metadata=read"), PERMISSIONS);
-  for (const bad of ["contents=admin", "metadata=write", "workflows=write", "administration=read", "contents", "contents=read,contents=write", "Contents=read", "contents = read=write"]) {
+  assert.deepEqual(parsePermissions("contents=read,pull_requests=write,statuses=write,checks=read,actions=read"), {
+    contents: "read", pull_requests: "write", statuses: "write", checks: "read", actions: "read", metadata: "read",
+  });
+  assert.deepEqual(parsePermissions("statuses=read"), { statuses: "read", metadata: "read" });
+  for (const bad of ["contents=admin", "metadata=write", "workflows=write", "administration=read", "checks=write", "actions=write", "statuses=admin", "contents", "contents=read,contents=write", "Contents=read", "contents = read=write"]) {
     assert.throws(() => parsePermissions(bad), BrokerError, bad);
   }
 });
