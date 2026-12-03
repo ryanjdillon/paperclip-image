@@ -455,8 +455,14 @@ The runner itself:
     `contents: read`, so its runner sets
     `contents=read,pull_requests=write`.
     - Allowed entries: `contents=read`, `contents=write`,
-      `pull_requests=read`, `pull_requests=write` and `metadata=read`.
+      `pull_requests=read`, `pull_requests=write`, `statuses=read`,
+      `statuses=write`, `checks=read`, `actions=read` and `metadata=read`.
       Names and levels are lower case, with no space around `=`.
+    - The default has no `statuses`, `checks` or `actions`, because an App
+      without them would get no token. Add them in the list when the App
+      has them. `statuses=write` lets a reviewer post its verdict as a
+      commit status; `checks=read` and `actions=read` let an agent read its
+      PR's CI results (DIL-1107).
     - The broker does not ask for a permission that the list leaves out.
       It always asks for `metadata=read`.
     - GitHub refuses the whole request when it asks for more than the App
