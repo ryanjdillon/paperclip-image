@@ -45,7 +45,7 @@ FROM ghcr.io/paperclipai/paperclip:2026.1117.0@sha256:bdf38d10544dc6c831e16dc027
 # Debian 13: Paperclip's own runner needs glibc 2.39 or newer on the
 # execution host (PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION in
 # packages/shared/src/agent-runner.ts). Debian 12 has 2.36.
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
+FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
 
 # ripgrep and fd (Debian's fdfind, which pi also looks for): for agent CLIs
 # that want system rg/fd (pi's grep and find tools; Claude Code bundles its own
