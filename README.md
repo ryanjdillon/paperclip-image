@@ -401,7 +401,7 @@ The runner itself:
     | 4 | 403 `forbidden_target` | A non-public address, a port other than 443, or plain HTTP (also in a redirect) |
     | 5 | 413 `too_large` | The page passed 20 MiB on the wire |
     | 6 | 415 `unsupported_type` | Not HTML, plain text, Markdown, CSV, JSON or PDF: for example an image |
-    | 7 | 422 `blocked` | The site refused automated reading, and the service found no usable archive copy |
+    | 7 | 422 `blocked` | The site refused automated reading, and no archive copy was used (stderr says why) |
     | 8 | 502 `upstream_error` | DNS, connection or TLS failure, or an HTTP error from the site |
     | 9 | 503 `busy` | The service is busy; try again later |
     | 10 | 504 `timeout` | The page did not load in the fetch timeout |
