@@ -370,8 +370,8 @@ The runner itself:
     timeout for the service to answer. If `WEB_FETCH_CLIENT_TIMEOUT_MS` is
     shorter than the fetch timeout, it prints a warning on stderr.
   - The output is a header block (Title, URL, Final URL, Fetched at in UTC,
-    Truncated), a note, an empty line, and the Markdown between two
-    markers:
+    Truncated, Source, and PDF pages for a PDF), a note, an empty line, and
+    the Markdown between two markers:
 
     ```text
     ----- BEGIN PAGE <nonce> -----
@@ -400,8 +400,8 @@ The runner itself:
     | 3 | 400 `bad_request` | The service refused the request |
     | 4 | 403 `forbidden_target` | A non-public address, a port other than 443, or plain HTTP (also in a redirect) |
     | 5 | 413 `too_large` | The page passed 20 MiB on the wire |
-    | 6 | 415 `unsupported_type` | Not HTML, plain text, Markdown, CSV or JSON: for example a PDF or an image |
-    | 7 | 422 `blocked` | The site refused automated reading |
+    | 6 | 415 `unsupported_type` | Not HTML, plain text, Markdown, CSV, JSON or PDF: for example an image |
+    | 7 | 422 `blocked` | The site refused automated reading, and the service found no usable archive copy |
     | 8 | 502 `upstream_error` | DNS, connection or TLS failure, or an HTTP error from the site |
     | 9 | 503 `busy` | The service is busy; try again later |
     | 10 | 504 `timeout` | The page did not load in the fetch timeout |
@@ -411,9 +411,20 @@ The runner itself:
   - "blocked" means that the site refused the browser: HTTP 401, 403, 407,
     429 or 451, or a bot check such as a CAPTCHA. The service does not try
     to get around it. Use another source, or ask the owner.
+  - Source (DIL-1118). When the live page is blocked, empty or fails, the
+    service reads the latest Internet Archive copy of the URL. Then the
+    `Source:` line says `archive copy, not the live page`, with the
+    service, the capture time, the snapshot URL and why the live page
+    failed, and the page starts with an `ARCHIVE COPY` line from the
+    service. Otherwise it says `live page`. When the archive has no usable
+    copy, the error line on stderr ends with `; archive copy: <why>`. The
+    service is described in nix-config `docs/k3s/aitools.md` ("web-fetch").
+  - A PDF is read as text, with a `[page N]` line before each page, and
+    the header has `PDF pages: <read> of <total> read`.
   - The build tests it (`runner/web-fetch.test.mjs`): the installed command
     against a stub service, for success, the page markers with a fake END
-    marker, character removal, truncation, each error code, a service that
+    marker, character removal, truncation, the Source line of an archive
+    copy, the PDF pages line, the archive reason on stderr, each error code, a service that
     is down or hangs, bad URLs and options, a bad `WEB_FETCH_URL`, `--json`,
     and a direct service call with dead proxy variables and `NO_PROXY`.
 - `env` and `printenv` (`/usr/local/lib/paperclip-shims`, linked from
