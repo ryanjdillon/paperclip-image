@@ -212,7 +212,7 @@ test("blocked (422): exit 7, one line on stderr, nothing on stdout", async () =>
   assert.equal(out.code, 7);
   assert.equal(out.stdout, "");
   assert.equal(out.stderr.split("\n").length, 2);
-  assert.match(out.stderr, /site refused automated reading and has no usable archive copy; use another source, or ask the owner/);
+  assert.match(out.stderr, /site refused automated reading, and no archive copy was used; use another source, or ask the owner/);
   assert.doesNotMatch(out.stderr, /verify you are human/);
 });
 

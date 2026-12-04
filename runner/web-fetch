@@ -53,7 +53,7 @@ const ERRORS = {
   403: ["forbidden_target", "the target is not allowed (non-public address, port other than 443, or plain HTTP)"],
   413: ["too_large", "the page is larger than 20 MiB"],
   415: ["unsupported_type", "the page type is not supported (for example an image)"],
-  422: ["blocked", "the site refused automated reading and has no usable archive copy; use another source, or ask the owner"],
+  422: ["blocked", "the site refused automated reading, and no archive copy was used; use another source, or ask the owner"],
   502: ["upstream_error", "the site could not be reached or answered with an error"],
   503: ["busy", "the service is busy; try again later"],
   504: ["timeout", "the page did not load in time"],
