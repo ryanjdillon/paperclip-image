@@ -438,12 +438,16 @@ The runner itself:
   scan gate. `/usr/bin/env`, `set`, `export -p`, `declare -p` and
   `/proc/self/environ` still show values: this stops the common accident, not
   a determined agent.
-- git to GitHub over SSH on port 443 (`ssh.github.com`, since egress is
-  HTTPS only): `/etc/ssh/ssh_config.d/github.conf` uses a deploy key mounted
-  at `/run/secrets/git/skrap/key` and GitHub's host keys pinned in
-  `/etc/ssh/github_known_hosts`. Commits are made as "dillonteknisk agents"
-  (`/etc/gitconfig`). This stays until the deploy key is retired
-  (DIL-1047, after gh-broker works).
+- Agent runs use git over HTTPS only, with a gh-broker token (below). The
+  image has no `insteadOf` and no `pushInsteadOf` (DIL-1047). Commits are
+  made as the App's bot user, or as "dillonteknisk agents" when the broker
+  has not found it (`/etc/gitconfig`).
+- git to GitHub over SSH on port 443 (`ssh.github.com`), for jobs only:
+  `/etc/ssh/ssh_config.d/github.conf` uses a read-only deploy key that the
+  job mounts at `/run/secrets/git/skrap/key`, and GitHub's host keys pinned
+  in `/etc/ssh/github_known_hosts`. nix-config's paperclip-company reconcile,
+  benchmark and skrap-mirror jobs use it. The runner pods mount no key, and
+  their egress does not allow `ssh.github.com`.
 - GitHub credentials (`runner/gh-broker`, DIL-1047). A GitHub App's
   installation token gives git and `gh` access over HTTPS to a fixed list of
   repositories.
@@ -526,15 +530,15 @@ The runner itself:
     wrapper in front of Debian's `/usr/bin/gh`: without `GH_TOKEN` or
     `GITHUB_TOKEN`, it gets a token with `gh-broker-client token` and gives
     it to gh in `GH_TOKEN`. `GH_BROKER_URL` overrides the broker for both
-    (default `http://127.0.0.1:3100`). skrap still goes over SSH with the
-    deploy key: its `insteadOf` rewrites the URL to SSH, so git never asks
-    the https helper. The rewrite is a prefix match, so it also catches
-    any `https://github.com/ryanjdillon/skrap*` URL (for example
-    `skrap-mirror`).
+    (default `http://127.0.0.1:3100`). Every https GitHub URL goes to this
+    helper. A private repository outside `GH_BROKER_REPOSITORIES` gets
+    "Repository not found". `/etc/gitconfig` does not rewrite
+    `git@github.com:` remotes to https, because the jobs above need SSH. A
+    runner deployment adds that rewrite in its own include (nix-config does).
   - Deployment settings: `/etc/gitconfig` ends with an include of
     `/etc/paperclip-runner/git/gitconfig`, which git ignores when it is
     missing. Mount a ConfigMap directory there to add settings (for example
-    a rewrite to another deploy key). Do not mount a file over
+    a rewrite of ssh remotes to https). Do not mount a file over
     `/etc/gitconfig`: that hides the credential helper and the author
     include above.
   - The broker answers `POST /runtime-tools/github/credentials` and
@@ -580,7 +584,8 @@ The runner itself:
   - `no_proxy` and `NO_PROXY` cover loopback, `.svc` and `.cluster.local`.
   - `NODE_USE_ENV_PROXY=1` makes Node honour them (Node 24.0.0 and later).
 
-  The ssh config sends git over SSH through the same proxy, with
+  In a job with `https_proxy` set, the ssh config sends git over SSH
+  through the same proxy, with
   `ssh-proxy-connect` and OpenBSD netcat, and sends a keepalive every 10 s.
   Without `https_proxy`, for example in a job that reads no profile,
   `ssh-proxy-connect` connects directly. It refuses a proxy URL with
