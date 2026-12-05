@@ -12,26 +12,21 @@
 	defaultBranch = main
 [push]
 	autoSetupRemote = true
-# skrap is cloned, fetched and pushed as https://github.com/ryanjdillon/skrap
-# and git uses SSH with the deploy key, until the deploy key is retired
-# (DIL-1047): gh-broker-client below answers for other https GitHub URLs.
-# Agents see only the https form: pi's redactor rewrites `git@github.com` as
-# an email address. insteadOf is a prefix match, so it covers skrap,
-# skrap.git and any other ryanjdillon/skrap* URL (such as skrap-mirror, which
-# the deploy key cannot reach); other https GitHub URLs are untouched.
-[url "git@github.com:ryanjdillon/skrap"]
-	insteadOf = https://github.com/ryanjdillon/skrap
+# Agents use https for every GitHub repository, with a token from gh-broker
+# (DIL-1047). There is no rewrite to SSH. This file also has no rewrite of
+# ssh remotes to https: the jobs that use this image with their own read-only
+# deploy key (the ssh config in /etc/ssh/ssh_config.d/github.conf) clone
+# git@github.com: URLs. The runner deployment adds that rewrite in its own
+# include (below).
 # https://github.com: a token from gh-broker (DIL-1047), for host-mode runs
 # (Legacy SSH runs; managed runs get git config from Paperclip's launcher and
 # never read this file). The empty helper clears any helper set before it.
-# skrap's insteadOf above still sends skrap over SSH with the deploy key.
 [credential "https://github.com"]
 	helper =
 	helper = /usr/local/bin/gh-broker-client
-# Settings of the deployment (for example nix-config's rewrite of
-# dillonteknisk-docs to its own deploy key), from a ConfigMap that the runner
-# mounts as a directory. git ignores a missing include. Last, so that the
-# deployment can add to or override anything above without a copy of this
-# file over /etc/gitconfig.
+# Settings of the deployment, from a ConfigMap that the runner mounts as a
+# directory. git ignores a missing include. Last, so that the deployment can
+# add to or override anything above without a copy of this file over
+# /etc/gitconfig.
 [include]
 	path = /etc/paperclip-runner/git/gitconfig

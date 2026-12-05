@@ -317,19 +317,25 @@ RUN ln -s /usr/local/lib/paperclip-shims/env /usr/local/bin/env \
  && ! /usr/local/bin/printenv | grep -q secret \
  && [ "$(sh -lc 'command -v env')" = /usr/local/bin/env ]
 COPY sshd_config /etc/ssh/sshd_config
-# git over SSH to GitHub on port 443, with pinned host keys; the deploy key
-# comes from the deployment (/run/secrets/git/skrap/key).
-# In a run, through the egress proxy (ssh-proxy-connect, DIL-888).
+# git over SSH to GitHub on port 443, with pinned host keys, for the jobs
+# that use this image with a read-only deploy key at /run/secrets/git/skrap/key
+# (nix-config: the paperclip-company reconcile, the benchmark and
+# skrap-mirror). Agent runs use https and gh-broker only (DIL-1047); the
+# runner pods mount no key. Through the egress proxy when https_proxy is set
+# (ssh-proxy-connect, DIL-888).
 COPY ssh_config_github.conf /etc/ssh/ssh_config.d/github.conf
 COPY --chmod=755 ssh-proxy-connect.sh /usr/local/bin/ssh-proxy-connect
 COPY github_known_hosts /etc/ssh/github_known_hosts
 COPY gitconfig /etc/gitconfig
 # The credential helper for https://github.com is gh-broker-client, after an
 # empty helper, the author include points at the broker's file, and the
-# deployment's include comes last.
+# deployment's include comes last. No URL rewrite: https GitHub URLs stay
+# https, so git asks gh-broker-client (DIL-1047).
 RUN [ "$(git config --system --get-all credential.https://github.com.helper | tr '\n' ,)" = ",/usr/local/bin/gh-broker-client," ] \
  && [ "$(git config --system --get-all include.path | tr '\n' ,)" = "/run/gh-broker/author.gitconfig,/etc/paperclip-runner/git/gitconfig," ] \
- && [ "$(git config --system --get user.name)" = "dillonteknisk agents" ]
+ && [ "$(git config --system --get user.name)" = "dillonteknisk agents" ] \
+ && ! git config --system --get-regexp '^url\.' \
+ && [ "$(git ls-remote --get-url https://github.com/ryanjdillon/skrap)" = https://github.com/ryanjdillon/skrap ]
 # ssh-proxy-connect, with a stub netcat that prints its arguments: direct
 # without a proxy, a CONNECT tunnel with https_proxy and with HTTPS_PROXY
 # only, and for a proxy URL with credentials exit code 64 without running
