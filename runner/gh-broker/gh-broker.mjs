@@ -330,6 +330,24 @@ export function writeAuthorFile(file, identity) {
 }
 
 /**
+ * The GitHub ssh remote forms that become https remotes. nix-config's
+ * git-system.conf (the runners' include) has the same list, so host-mode and
+ * managed runs rewrite the same forms (DIL-1047). git applies only the
+ * longest matching prefix, so these forms do not shadow each other.
+ */
+export const SSH_REMOTE_PREFIXES = Object.freeze([
+  "git@github.com:",
+  "ssh://git@github.com/",
+  "ssh://github.com/",
+  "github.com:",
+  "git@ssh.github.com:",
+  "ssh://git@ssh.github.com/",
+  "ssh://git@ssh.github.com:443/",
+  "git@www.github.com:",
+  "ssh://git@www.github.com/",
+]);
+
+/**
  * The environment for an "available" answer, in the form that Paperclip's
  * own broker gives (server/src/services/git-credentials.ts,
  * buildGitAuthInvocation). The empty helper clears ambient helpers; the
@@ -341,10 +359,7 @@ export function credentialEnvironment(token, author) {
     ["credential.helper", ""],
     ["credential.https://github.com.helper", GIT_CREDENTIAL_HELPER],
     ["credential.https://www.github.com.helper", GIT_CREDENTIAL_HELPER],
-    ["url.https://github.com/.insteadOf", "git@github.com:"],
-    ["url.https://github.com/.insteadOf", "ssh://git@github.com/"],
-    ["url.https://github.com/.insteadOf", "git@www.github.com:"],
-    ["url.https://github.com/.insteadOf", "ssh://git@www.github.com/"],
+    ...SSH_REMOTE_PREFIXES.map((prefix) => ["url.https://github.com/.insteadOf", prefix]),
     ...(author ? [["user.name", author.name], ["user.email", author.email]] : []),
   ];
   return {

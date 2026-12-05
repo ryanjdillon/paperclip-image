@@ -329,13 +329,16 @@ COPY github_known_hosts /etc/ssh/github_known_hosts
 COPY gitconfig /etc/gitconfig
 # The credential helper for https://github.com is gh-broker-client, after an
 # empty helper, the author include points at the broker's file, and the
-# deployment's include comes last. No URL rewrite: https GitHub URLs stay
-# https, so git asks gh-broker-client (DIL-1047).
+# deployment's include comes last. No URL rewrite (also not in an include
+# that exists at build time): https GitHub URLs stay https, so git asks
+# gh-broker-client (DIL-1047), and git@github.com: stays SSH for the jobs
+# that use the ssh config above.
 RUN [ "$(git config --system --get-all credential.https://github.com.helper | tr '\n' ,)" = ",/usr/local/bin/gh-broker-client," ] \
  && [ "$(git config --system --get-all include.path | tr '\n' ,)" = "/run/gh-broker/author.gitconfig,/etc/paperclip-runner/git/gitconfig," ] \
  && [ "$(git config --system --get user.name)" = "dillonteknisk agents" ] \
- && ! git config --system --get-regexp '^url\.' \
- && [ "$(git ls-remote --get-url https://github.com/ryanjdillon/skrap)" = https://github.com/ryanjdillon/skrap ]
+ && ! git config --system --includes --get-regexp '^url\.' \
+ && [ "$(git ls-remote --get-url https://github.com/ryanjdillon/skrap)" = https://github.com/ryanjdillon/skrap ] \
+ && [ "$(git ls-remote --get-url git@github.com:x/y)" = git@github.com:x/y ]
 # ssh-proxy-connect, with a stub netcat that prints its arguments: direct
 # without a proxy, a CONNECT tunnel with https_proxy and with HTTPS_PROXY
 # only, and for a proxy URL with credentials exit code 64 without running

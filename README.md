@@ -515,11 +515,12 @@ The runner itself:
     `PAPERCLIP_GIT_TOKEN`, the author variables and `GIT_CONFIG_*`. The
     config clears other credential helpers, adds Paperclip's own helper for
     `https://github.com` (it reads the token from `PAPERCLIP_GIT_TOKEN`),
-    and rewrites `git@github.com:` and `ssh://git@github.com/` remotes to
-    `https://github.com/`. A fault gives `status: "unavailable"` with a
-    reason, which the launcher prints. With a token, the launcher refuses
-    `gh repo create` and `gh repo fork` and names a `create_repository`
-    tool of the GitHub connection. This setup has no such tool, and the
+    and rewrites GitHub ssh remotes to `https://github.com/` (the forms in
+    `SSH_REMOTE_PREFIXES` in `gh-broker.mjs`; nix-config's
+    `git-system.conf` has the same list). A fault gives
+    `status: "unavailable"` with a reason, which the launcher prints. With
+    a token, the launcher refuses `gh repo create` and `gh repo fork` and
+    names a `create_repository` tool of the GitHub connection. This setup has no such tool, and the
     token cannot create or fork a repository anyway.
   - Host-mode runs (Legacy SSH runs with no Paperclip GitHub connection
     and trust preset `standard`; a low-trust Legacy run is managed and uses
