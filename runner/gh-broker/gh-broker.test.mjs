@@ -325,6 +325,29 @@ test("credential environment: every key passes the launcher's filter", () => {
   assert.equal(bare.GIT_AUTHOR_NAME, undefined);
 });
 
+test("credential environment: real git rewrites every GitHub ssh form to https", async () => {
+  const env = credentialEnvironment("TKN-value-123", null);
+  const forms = {
+    "git@github.com:o/r.git": "https://github.com/o/r.git",
+    "ssh://git@github.com/o/r": "https://github.com/o/r",
+    "ssh://github.com/o/r": "https://github.com/o/r",
+    "github.com:o/r": "https://github.com/o/r",
+    "git@ssh.github.com:o/r": "https://github.com/o/r",
+    "ssh://git@ssh.github.com/o/r": "https://github.com/o/r",
+    "ssh://git@ssh.github.com:443/o/r": "https://github.com/o/r",
+    "git@www.github.com:o/r": "https://github.com/o/r",
+    "ssh://git@www.github.com/o/r": "https://github.com/o/r",
+    "https://github.com/o/r": "https://github.com/o/r",
+    "git@gitlab.com:o/r": "git@gitlab.com:o/r",
+  };
+  for (const [from, to] of Object.entries(forms)) {
+    const out = await new Promise((resolve, reject) => execFile("git", ["ls-remote", "--get-url", from], {
+      env: { PATH: process.env.PATH, HOME: tmpdir(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...env },
+    }, (error, stdout) => (error ? reject(error) : resolve(stdout.trim()))));
+    assert.equal(out, to, from);
+  }
+});
+
 test("loggablePath drops the query and odd characters", () => {
   assert.equal(loggablePath(`/api/x?token=${QUERY_SECRET}`), "/api/x");
   assert.equal(loggablePath("/a b\u0000c"), "/a?b?c");
