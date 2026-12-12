@@ -6,10 +6,11 @@
 # goes to gh in GH_TOKEN, never in argv. If the broker has no token, gh runs
 # without one, and gh-broker-client says why on stderr.
 #
-# It never shows the token to the agent (DIL-1162). A token in the model's
-# context makes the gateway's secret scan refuse every later request of the
-# run, so `gh auth token` is refused and `gh auth status` has its token
-# masked.
+# It keeps the token out of the agent's own gh output (DIL-1162). A token in
+# the model's context makes the gateway's secret scan refuse every later
+# request of the run. So gh refuses the commands that print the token, or
+# that could define a command to print it, and masks it in `gh auth status`.
+# This is not a security boundary: the run can still read GH_TOKEN itself.
 real=@GH_REAL@
 client=@GH_BROKER_CLIENT@
 if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
@@ -19,11 +20,22 @@ if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
   fi
   unset token
 fi
+refuse() {
+  echo "gh: this runner does not allow 'gh $1': it can show the token. Run a gh command that uses the token instead." >&2
+  exit 1
+}
+case ${1:-} in
+  alias)
+    case ${2:-} in set|import) refuse "alias ${2}" ;; esac
+    ;;
+  extension|extensions|ext)
+    case ${2:-} in install|create|exec) refuse "extension ${2}" ;; esac
+    ;;
+esac
 if [ "${1:-}" = auth ]; then
   case ${2:-} in
-    token)
-      echo "gh: this runner does not print tokens. Run a gh command that uses the token instead." >&2
-      exit 1
+    token|git-credential)
+      refuse "auth ${2}"
       ;;
     status)
       out=$("$real" "$@" 2>&1)
