@@ -58,6 +58,87 @@ case $broker in
     ;;
 esac
 
+# A slot for each agy run (DIL-1187): at most N servers run at once on this
+# runner, N from `max-concurrent` in the agy mount (1 to 16), default 1.
+# The runs share GEMINI_HOME (the token files and the skills link below) and
+# one Gemini quota. The run takes its slot before it changes a file in
+# GEMINI_HOME.
+#
+# The lock files are in the image. root owns the directory and the files,
+# and the wrapper opens them read-only, so an agent cannot plant, replace or
+# truncate them. An agent can still hold one (it is the same user), so this
+# is a cooperative limit.
+#
+# A run that finds every slot busy waits, but not for long. Paperclip gives
+# the ACP handshake (start, initialize and session/new) 60 s
+# (ACPX_HANDSHAKE_TIMEOUT_MS, Paperclip 2026.1117.0
+# packages/adapter-utils/src/acpx-engine/constants.ts:13), and the wait
+# counts against it. So the default wait is 30 s. Then the run fails with
+# exit 75 and the reason on stderr. AGY_SLOT_WAIT_MAX (seconds, 0 to 3600)
+# changes the wait. Above about 45 s, the handshake times out first.
+slot_dir=/usr/local/lib/agy-acp/slots
+slots_file=${AGY_SLOTS_FILE:-/etc/paperclip-runner/agy/max-concurrent}
+slots=1
+if [ -r "$slots_file" ]; then
+  n=$(tr -dc 0-9 <"$slots_file" | cut -c1-3)
+  if [ -n "$n" ] && [ "$n" -ge 1 ] && [ "$n" -le 16 ]; then
+    slots=$n
+  else
+    echo "agy-acp: ignoring max-concurrent in $slots_file (want 1 to 16); using $slots" >&2
+  fi
+fi
+max_wait=30
+case ${AGY_SLOT_WAIT_MAX:-} in
+  '') ;;
+  *[!0-9]* | ?????*)
+    echo "agy-acp: ignoring AGY_SLOT_WAIT_MAX (want 0 to 3600); using $max_wait" >&2
+    ;;
+  *)
+    if [ "$AGY_SLOT_WAIT_MAX" -le 3600 ]; then
+      max_wait=$AGY_SLOT_WAIT_MAX
+    else
+      echo "agy-acp: ignoring AGY_SLOT_WAIT_MAX (want 0 to 3600); using $max_wait" >&2
+    fi
+    ;;
+esac
+# A signal while the run waits ends the run. It has no slot yet.
+trap 'exit 130' INT TERM HUP
+waited=0
+slot=
+while :; do
+  i=1
+  while [ "$i" -le "$slots" ]; do
+    # Try the open in a subshell first: a failed redirection on `exec` ends
+    # this shell without a clear message.
+    if ! (: <"$slot_dir/$i") 2>/dev/null; then
+      echo "agy-acp: cannot open the slot lock $slot_dir/$i" >&2
+      exit 69
+    fi
+    exec 9<"$slot_dir/$i"
+    if flock -n 9; then
+      slot=$i
+      break
+    fi
+    exec 9<&-
+    i=$((i + 1))
+  done
+  [ -n "$slot" ] && break
+  # A cancelled run's process-session wrapper (the parent) goes away. Then
+  # stop, and do not start the server.
+  if ! kill -0 "$PPID" 2>/dev/null; then
+    exit 129
+  fi
+  if [ $((waited % 10)) -eq 0 ]; then
+    echo "agy-acp: all $slots agy slots on this runner are busy; waiting (${waited}s of ${max_wait}s)" >&2
+  fi
+  if [ "$waited" -ge "$max_wait" ]; then
+    echo "agy-acp: no agy slot is free after ${waited}s; giving up" >&2
+    exit 75
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+
 umask 077
 state="$GEMINI_HOME/antigravity-acp"
 mkdir -p "$state"
@@ -97,6 +178,7 @@ mv -f "$bundle_tmp" "$bundle"
 # config/skills becomes a link to this run's directory. Without that
 # directory the link goes, so a run never sees the skills of an older run.
 # GEMINI_HOME is shared: with two agy runs at once, the last start wins.
+# The slot above prevents that with the default of 1 slot.
 # A real directory at config/skills is left alone.
 mkdir -p "$GEMINI_HOME/config"
 if [ -e "$skills" ] && [ ! -L "$skills" ]; then
@@ -143,4 +225,32 @@ export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
 # from the session requests. Paperclip sends its own servers on each run on
 # an issue; the runner cannot reach them, and agy stops without them
 # (DIL-1006).
-exec /usr/local/bin/node /usr/local/lib/agy-acp/mcp-filter.mjs "$real" --uid= "$@"
+#
+# This shell keeps the slot's lock until the server ends, so it does not
+# exec. The server gets the lock's descriptor closed, so a process that a
+# run leaves behind does not keep the slot. sh gives a background command
+# /dev/null as stdin, so the server gets this shell's stdin (the ACP
+# channel) back through descriptor 3. The shell sends TERM, INT and HUP on
+# to the server, waits for it, and exits with its status.
+# Paperclip's process-session wrapper stops a session with TERM to this
+# shell, then KILL after 3 s. KILL ends this shell and frees the slot while
+# the server can still run; the lease's end stops every process of the
+# lease (sandbox-ssh, stopProcessesScript).
+exec 3<&0
+child=
+forward() {
+  [ -n "$child" ] && kill -"$1" "$child" 2>/dev/null || true
+}
+trap 'forward TERM' TERM
+trap 'forward INT' INT
+trap 'forward HUP' HUP
+/usr/local/bin/node /usr/local/lib/agy-acp/mcp-filter.mjs "$real" --uid= "$@" <&3 3<&- 9<&- &
+child=$!
+exec 3<&-
+while :; do
+  rc=0
+  wait "$child" || rc=$?
+  # A trapped signal ends `wait` early, and the server still runs.
+  kill -0 "$child" 2>/dev/null || break
+done
+exit "$rc"

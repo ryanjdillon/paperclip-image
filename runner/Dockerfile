@@ -182,15 +182,25 @@ RUN dir="/opt/antigravity/${AGY_ACP_VERSION}" \
 # servers (runner/agy-acp, DIL-1006). Its tests run here, so a failed test fails the
 # build. skills.test.sh tests the wrapper's skills link (DIL-963) on a copy
 # of the installed wrapper, through the filter, with a stub server that
-# prints where the link points.
+# prints where the link points. slot.test.sh tests the wrapper's slot
+# (DIL-1187): a second start waits until the first one ends.
+# The slot lock files (slots/1 to 16): root owns them and their directory,
+# and the wrapper opens them read-only, so an agent cannot plant or replace
+# them.
 COPY agy-acp /usr/local/lib/agy-acp
 RUN cd /usr/local/lib/agy-acp \
+ && mkdir slots \
+ && i=1 && while [ "$i" -le 16 ]; do : >"slots/$i"; i=$((i + 1)); done \
+ && chmod 444 slots/* \
  && node --test mcp-filter.test.mjs \
  && printf '#!/bin/sh\nl="$GEMINI_HOME/config/skills"\nif [ -L "$l" ]; then readlink "$l"; elif [ -d "$l" ]; then echo dir; else echo none; fi\n' >/tmp/agy-stub \
  && chmod 755 /tmp/agy-stub \
  && sh skills.test.sh /usr/local/bin/agy-acp /tmp/agy-stub \
- && rm -f mcp-filter.test.mjs skills.test.sh /tmp/agy-stub \
- && chmod -R go-w,a+rX /usr/local/lib/agy-acp
+ && sh slot.test.sh /usr/local/bin/agy-acp \
+ && rm -f mcp-filter.test.mjs skills.test.sh slot.test.sh /tmp/agy-stub \
+ && chmod -R go-w,a+rX /usr/local/lib/agy-acp \
+ && test "$(stat -c '%a %U %G' slots slots/1 slots/16)" = "$(printf '755 root root\n444 root root\n444 root root')" \
+ && test ! -e slots/17
 # The token broker for agy-acp (runner/agy-broker), run in its own pod from
 # this image. Its tests run here: CI only builds this image, so a failed test fails
 # the build.
