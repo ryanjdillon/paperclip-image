@@ -21,7 +21,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$t/broker" "$t/gh" "$t/home" "$t/slots" "$t/s"
+mkdir -p "$t/broker" "$t/home" "$t/slots" "$t/s"
+# One agent id for every start: the slot does not look at it.
+aid=0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0
+# Tests 1 to 5 use 1 slot (the default is 3).
+printf '1\n' >"$t/max-concurrent"
 printf '{}\n' >"$t/broker/dummy-credentials"
 printf 'test CA\n' >"$t/ca.crt"
 printf '0123456789abcdef0123456789abcdef\n' >"$t/secret"
@@ -70,10 +74,11 @@ check() {
 start() {
   id=$1
   shift
-  printf 'line-%s\n' "$id" | env HOME="$t/home" GEMINI_HOME="$t/gh" \
+  printf 'line-%s\n' "$id" | env HOME="$t/home" AGY_HOME_ROOT="$t/root" \
     AGY_BROKER_URL="file://$t/broker" AGY_BROKER_CA="$t/ca.crt" \
     AGY_BROKER_CALLER_SECRET="$t/secret" AGY_SLOTS_FILE="$t/max-concurrent" \
-    AGY_TEST_DIR="$t/s" AGY_TEST_SLOTS="$t/slots" AGY_TEST_ID="$id" "$@" "$t/agy-acp" 2>"$t/s/$id.err" &
+    AGY_TEST_DIR="$t/s" AGY_TEST_SLOTS="$t/slots" AGY_TEST_ID="$id" \
+    PAPERCLIP_AGENT_ID="$aid" "$@" "$t/agy-acp" 2>"$t/s/$id.err" &
   pid=$!
   pids="$pids $pid"
 }
@@ -148,9 +153,9 @@ pf=$pid
 wait_file "$t/s/f.started" 15 || check "f starts after d" started missing
 
 # 5. A waiting start stops when its parent is gone.
-env HOME="$t/home" GEMINI_HOME="$t/gh" AGY_BROKER_URL="file://$t/broker" \
+env HOME="$t/home" AGY_HOME_ROOT="$t/root" AGY_BROKER_URL="file://$t/broker" \
   AGY_BROKER_CA="$t/ca.crt" AGY_BROKER_CALLER_SECRET="$t/secret" \
-  AGY_SLOTS_FILE="$t/max-concurrent" AGY_TEST_DIR="$t/s" AGY_TEST_ID=g \
+  AGY_SLOTS_FILE="$t/max-concurrent" AGY_TEST_DIR="$t/s" AGY_TEST_ID=g PAPERCLIP_AGENT_ID="$aid" \
   AGY_SLOT_WAIT_MAX=60 \
   sh -c '"$0" </dev/null 2>/dev/null & echo $! >"$1"; sleep 1' "$t/agy-acp" "$t/g.pid"
 pg=$(cat "$t/g.pid")
@@ -180,20 +185,38 @@ check "h exit status" 0 "$st"
 wait_rc "$pi"
 check "i exit status" 0 "$st"
 
-# 7. A value out of range is ignored, with a warning: 1 slot.
-printf '0\n' >"$t/max-concurrent"
-start j
-pj=$pid
-wait_file "$t/s/j.started" 15 || check "j starts" started missing
-start k AGY_SLOT_WAIT_MAX=0
-pk=$pid
-wait_rc "$pk"
-check "k finds the one slot busy" 75 "$st"
-grep -q 'ignoring max-concurrent' "$t/s/k.err" || check "k warns" "a warning" "$(cat "$t/s/k.err")"
-: >"$t/s/j.release"
-wait_rc "$pj"
-check "j exit status" 0 "$st"
-rm -f "$t/max-concurrent"
+# 7. A value out of range is ignored, with a warning: the default, 3 slots.
+# Without the file, also 3.
+for conf in bad none; do
+  if [ "$conf" = bad ]; then printf '0\n' >"$t/max-concurrent"; else rm -f "$t/max-concurrent"; fi
+  rm -f "$t/s"/j* "$t/s"/k*
+  start j1
+  pj1=$pid
+  start j2
+  pj2=$pid
+  start j3
+  pj3=$pid
+  for j in j1 j2 j3; do
+    wait_file "$t/s/$j.started" 15 || check "$j starts ($conf)" started missing
+  done
+  start k AGY_SLOT_WAIT_MAX=0
+  pk=$pid
+  wait_rc "$pk"
+  check "k finds the 3 slots busy ($conf)" 75 "$st"
+  if [ "$conf" = bad ]; then
+    grep -q 'ignoring max-concurrent' "$t/s/k.err" || check "k warns" "a warning" "$(cat "$t/s/k.err")"
+  else
+    check "no warning without the file" "" "$(grep 'ignoring' "$t/s/k.err" || true)"
+  fi
+  : >"$t/s/j1.release"
+  : >"$t/s/j2.release"
+  : >"$t/s/j3.release"
+  for p in $pj1 $pj2 $pj3; do
+    wait_rc "$p"
+    check "j exit status ($conf)" 0 "$st"
+  done
+done
+printf '1\n' >"$t/max-concurrent"
 
 # 8. A missing lock file stops the start with 69.
 chmod 755 "$t/slots"

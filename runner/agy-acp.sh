@@ -14,9 +14,12 @@
 # Paperclip runs come in over SSH, so they do not see the container's
 # environment: the defaults below are the deployment's fixed paths.
 # GEMINI_HOME is fixed too, because Paperclip points HOME at a new directory
-# for each remote run. Every agent on the runner shares one user, so every
-# agent can read and change this directory, transcripts included, also while
-# a server runs. It holds no secret.
+# for each remote run. Each agent gets its own GEMINI_HOME (DIL-1187):
+# /home/node/.antigravity/agents/<PAPERCLIP_AGENT_ID>. So two agents that run
+# at once do not change each other's token files or skills link. A GEMINI_HOME
+# from the caller is ignored. Every agent on the runner shares one user, so
+# every agent can still read and change every agent's directory, transcripts
+# included, also while a server runs. It holds no secret.
 # Installed as /usr/local/bin/agy-acp by the Dockerfile, which fills in the
 # real server.
 set -eu
@@ -25,7 +28,21 @@ real=@AGY_REAL@
 broker=${AGY_BROKER_URL:-http://agy-broker.paperclip-agents.svc.cluster.local:8787}
 ca=${AGY_BROKER_CA:-/etc/paperclip-runner/agy/ca.crt}
 caller_secret_file=${AGY_BROKER_CALLER_SECRET:-/run/secrets/agy-broker-caller/secret}
-GEMINI_HOME=${GEMINI_HOME:-/home/node/.antigravity}
+home_root=${AGY_HOME_ROOT:-/home/node/.antigravity}
+
+# Paperclip sets PAPERCLIP_AGENT_ID for every run (buildPaperclipEnv in
+# packages/adapter-utils/src/server-utils.ts:3308, which the ACP engine uses
+# in acpx-engine/execute.ts:2025). Only a lowercase UUID makes a path: no
+# fallback to a shared home, which would bring back the race between agents.
+h='[0-9a-f]'
+case ${PAPERCLIP_AGENT_ID:-} in
+  $h$h$h$h$h$h$h$h-$h$h$h$h-$h$h$h$h-$h$h$h$h-$h$h$h$h$h$h$h$h$h$h$h$h) ;;
+  *)
+    echo "agy-acp: PAPERCLIP_AGENT_ID is missing or not a UUID; no GEMINI_HOME for this run" >&2
+    exit 69
+    ;;
+esac
+GEMINI_HOME=$home_root/agents/$PAPERCLIP_AGENT_ID
 
 if [ ! -r "$ca" ]; then
   echo "agy-acp: the broker CA $ca is missing" >&2
@@ -59,10 +76,11 @@ case $broker in
 esac
 
 # A slot for each agy run (DIL-1187): at most N servers run at once on this
-# runner, N from `max-concurrent` in the agy mount (1 to 16), default 1.
-# The runs share GEMINI_HOME (the token files and the skills link below) and
-# one Gemini quota. The run takes its slot before it changes a file in
-# GEMINI_HOME.
+# runner, N from `max-concurrent` in the agy mount (1 to 16), default 3. The
+# runs share one Gemini quota, so this is a safety cap. One run per agent at
+# a time comes from Paperclip (the agent's heartbeat.maxConcurrentRuns 1),
+# and each agent has its own GEMINI_HOME, so runs of different agents do not
+# need to wait for each other.
 #
 # The lock files are in the image. root owns the directory and the files,
 # and the wrapper opens them read-only, so an agent cannot plant, replace or
@@ -78,7 +96,7 @@ esac
 # changes the wait. Above about 45 s, the handshake times out first.
 slot_dir=/usr/local/lib/agy-acp/slots
 slots_file=${AGY_SLOTS_FILE:-/etc/paperclip-runner/agy/max-concurrent}
-slots=1
+slots=3
 if [ -r "$slots_file" ]; then
   n=$(tr -dc 0-9 <"$slots_file" | cut -c1-3)
   if [ -n "$n" ] && [ "$n" -ge 1 ] && [ "$n" -le 16 ]; then
@@ -177,8 +195,9 @@ mv -f "$bundle_tmp" "$bundle"
 # (acp_server/server.py resolve_skills_paths, acp_server/paths.py). So
 # config/skills becomes a link to this run's directory. Without that
 # directory the link goes, so a run never sees the skills of an older run.
-# GEMINI_HOME is shared: with two agy runs at once, the last start wins.
-# The slot above prevents that with the default of 1 slot.
+# GEMINI_HOME is the agent's own, so only a second run of the same agent
+# at once could change the link. Paperclip runs one at a time per agent
+# (heartbeat.maxConcurrentRuns 1).
 # A real directory at config/skills is left alone.
 mkdir -p "$GEMINI_HOME/config"
 if [ -e "$skills" ] && [ ! -L "$skills" ]; then
