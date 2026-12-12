@@ -213,7 +213,7 @@ RUN cd /usr/local/lib/gh-broker \
  && rm -rf gh-broker.test.mjs /tmp/gh-broker-test \
  && test -x /usr/bin/gh \
  && sed -e "s|@GH_REAL@|/usr/bin/gh|" -e "s|@GH_BROKER_CLIENT@|/usr/local/bin/gh-broker-client|" gh.sh >/usr/local/bin/gh \
- && rm gh.sh \
+ && mv gh.sh /usr/local/bin/gh.in \
  && chmod 755 /usr/local/bin/gh \
  && ! grep -q '@GH_' /usr/local/bin/gh \
  && sh -n /usr/local/bin/gh \
@@ -221,7 +221,15 @@ RUN cd /usr/local/lib/gh-broker \
  && chmod 755 gh-broker-client.mjs \
  && ln -s /usr/local/lib/gh-broker/gh-broker-client.mjs /usr/local/bin/gh-broker-client \
  && { GH_BROKER_URL=http://127.0.0.1:1 /usr/local/bin/gh-broker-client token 2>/dev/null; [ $? -eq 1 ]; } \
- && GH_TOKEN=unused /usr/local/bin/gh --version | grep -q '^gh version '
+ && GH_TOKEN=unused /usr/local/bin/gh --version | grep -q '^gh version ' \
+ && ! GH_TOKEN=unused /usr/local/bin/gh auth token 2>/dev/null \
+ && printf '#!/bin/sh\necho "  - Token: ghs_LEAKCHECK"\necho "{\\"token\\": \\"ghs_LEAKCHECK\\"}"\nexit 3\n' >/tmp/fake-gh \
+ && chmod 755 /tmp/fake-gh \
+ && sed -e "s|@GH_REAL@|/tmp/fake-gh|" -e "s|@GH_BROKER_CLIENT@|/bin/false|" /usr/local/bin/gh.in >/tmp/gh-mask \
+ && { GH_TOKEN=x sh /tmp/gh-mask auth status >/tmp/gh-mask.out; [ $? -eq 3 ]; } \
+ && ! grep -q LEAKCHECK /tmp/gh-mask.out \
+ && [ "$(grep -c 'hidden by the runner' /tmp/gh-mask.out)" -eq 2 ] \
+ && rm -f /tmp/fake-gh /tmp/gh-mask /tmp/gh-mask.out /usr/local/bin/gh.in
 
 # The provider pack (about 2.7 GB) and the daemon, root-owned and not writable
 # by the agent user. Only then does the daemon report the pack as protected
