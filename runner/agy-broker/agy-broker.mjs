@@ -24,16 +24,24 @@
 // not secret: an agent that reads them can send prompts through the broker,
 // but it cannot read the real token or reach other Google APIs.
 //
-// The broker does not authenticate its callers. In a sidecar, the loopback
-// address kept other pods out. In its own pod, the broker listens on all
-// addresses. A NetworkPolicy admits only the runner pods from the cluster.
-// kube-router also admits traffic from the pod's own node, so processes and
-// hostNetwork pods on that node can connect too. Caller authentication is a
-// follow-up (DIL-989). Such a caller can also use the chain to agent-egress,
-// which it can reach directly anyway; that proxy holds no secret.
+// Callers prove themselves with a shared secret (DIL-989). The runner holds
+// it in its own Secret, and agy-acp puts it into the proxy URL as
+// http://agy:<secret>@host:8787. agy 1.4.3's clients (its Python server and
+// its Go harness) send it as `Proxy-Authorization: Basic` on every CONNECT, and
+// agy-acp sends the same header on its /dummy-credentials request. Without
+// that header, or with a wrong value, the broker answers 407. /healthz stays
+// open for the kubelet. The NetworkPolicy admits only the runner pods from
+// the cluster, but kube-router also admits traffic from the pod's own node,
+// so processes and hostNetwork pods on that node can connect; the secret
+// keeps them out. Agents share the runner's user and can read the secret:
+// it separates the runner from other callers, not one agent from another.
+// The broker never logs the header or the secret. Such a caller can also use
+// the chain to agent-egress, which it can reach directly anyway; that proxy
+// holds no secret.
 import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -105,6 +113,52 @@ export function forwardHeaders(incoming, allowlist) {
 }
 
 const log = (...parts) => console.log("[agy-broker]", ...parts);
+
+// The user name in the proxy URL. Only the secret is a credential; the name
+// is fixed so that the whole user:secret pair is compared.
+export const CALLER_USER = "agy";
+// The shortest secret that the broker accepts: 128 bits as hex. The
+// deployment's Secret has 256 bits (64 hex characters).
+export const MIN_CALLER_SECRET_LENGTH = 32;
+
+/**
+ * A check for the Proxy-Authorization header: true only for Basic with
+ * agy:<secret>. Without a secret every header fails, so a missing Secret
+ * shuts the broker instead of opening it. The scheme name is case
+ * insensitive (RFC 9110): agy 1.4.3 sends "Basic" on some connections and
+ * "basic" on others. Both sides are hashed first, so timingSafeEqual compares equal
+ * lengths and the time does not depend on where the values differ.
+ */
+export function createCallerCheck(secret) {
+  if (typeof secret !== "string" || secret.length < MIN_CALLER_SECRET_LENGTH) return () => false;
+  const digest = (bytes) => createHash("sha256").update(bytes).digest();
+  const expected = digest(Buffer.from(`${CALLER_USER}:${secret}`, "utf8"));
+  return (header) => {
+    if (typeof header !== "string") return false;
+    const match = /^basic[ \t]+([A-Za-z0-9+/]+={0,2})[ \t]*$/i.exec(header);
+    if (!match) return false;
+    return timingSafeEqual(digest(Buffer.from(match[1], "base64")), expected);
+  };
+}
+
+/**
+ * The caller secret from its file: the first line, without white space.
+ * A missing, unreadable or short secret must not stop the broker (DIL-973):
+ * it logs the fault and returns null, and every caller then gets 407.
+ */
+export function callerSecretFromFile(path, { read = readFileSync, logger = log } = {}) {
+  let text;
+  try { text = read(path, "utf8"); } catch (error) {
+    logger(`caller secret ${path} is not readable (${error.code ?? "error"}); every caller gets 407`);
+    return null;
+  }
+  const secret = text.split("\n")[0].trim();
+  if (secret.length < MIN_CALLER_SECRET_LENGTH) {
+    logger(`caller secret ${path} is shorter than ${MIN_CALLER_SECRET_LENGTH} characters; every caller gets 407`);
+    return null;
+  }
+  return secret;
+}
 
 /**
  * The upstream URL for a request on a CCPA host, or null. The check runs on
@@ -388,12 +442,15 @@ export function connectDecision(authority, proxy) {
   return { action: "chain", host };
 }
 
-const REASONS = { 403: "Forbidden", 502: "Bad Gateway", 504: "Gateway Timeout" };
+const REASONS = { 403: "Forbidden", 407: "Proxy Authentication Required", 502: "Bad Gateway", 504: "Gateway Timeout" };
+const PROXY_AUTHENTICATE = 'Basic realm="agy-broker"';
+const NO_CALLER_CREDENTIAL = "agy-broker: no valid caller credential";
 
 /** Ends a CONNECT with a status and a one-line reason in the body. */
 function refuseTunnel(socket, status, message) {
   const body = `${message}\n`;
-  socket.end(`HTTP/1.1 ${status} ${REASONS[status]}\r\ncontent-type: text/plain\r\n`
+  const challenge = status === 407 ? `proxy-authenticate: ${PROXY_AUTHENTICATE}\r\n` : "";
+  socket.end(`HTTP/1.1 ${status} ${REASONS[status]}\r\n${challenge}content-type: text/plain\r\n`
     + `content-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
 }
 
@@ -473,15 +530,28 @@ export function egressProxyFromEnv(env = process.env, logger = log) {
   return proxy;
 }
 
+/**
+ * The broker. callerSecret: see createCallerCheck; without it, every request
+ * but /healthz gets 407.
+ */
 export function createBroker({
   readToken, tlsOptions, fetchImpl = fetch, logHeaderNames = false, allowlist = null,
-  egressProxy = null, egressHandshakeMs = EGRESS_HANDSHAKE_MS, logger = log,
+  egressProxy = null, egressHandshakeMs = EGRESS_HANDSHAKE_MS, logger = log, callerSecret = null,
 }) {
   const accessToken = createTokenSource({ readToken, fetchImpl });
   const terminated = createTerminatedServer({ accessToken, fetchImpl, logHeaderNames, allowlist });
+  const isCaller = createCallerCheck(callerSecret);
 
   const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && req.url === "/healthz") { res.writeHead(200); res.end("ok\n"); return; }
+    // Everything else needs the caller credential, also on a direct request.
+    // The log names the path only: never the header.
+    if (!isCaller(req.headers["proxy-authorization"])) {
+      logger("request refused: no valid caller credential:", req.method, /^\//.test(req.url ?? "") ? req.url.split("?")[0] : "-");
+      res.writeHead(407, { "proxy-authenticate": PROXY_AUTHENTICATE, "content-type": "text/plain", connection: "close" });
+      res.end(`${NO_CALLER_CREDENTIAL}\n`);
+      return;
+    }
     if (req.method === "GET" && req.url === "/dummy-credentials") {
       try {
         const credentials = dummyCredentials(readToken());
@@ -508,6 +578,14 @@ export function createBroker({
   // through agent-egress, or gets 403 without it (see the top of this file).
   server.on("connect", (req, socket, head) => {
     socket.on("error", () => socket.destroy());
+    if (!isCaller(req.headers["proxy-authorization"])) {
+      // The authority can be anything that a caller sent; log it only when
+      // it passes the same check as a host name.
+      const host = connectDecision(req.url, null).host ?? "-";
+      logger("CONNECT", host, "refuse", "no valid caller credential");
+      refuseTunnel(socket, 407, NO_CALLER_CREDENTIAL);
+      return;
+    }
     const decision = connectDecision(req.url, egressProxy);
     if (decision.action === "refuse") {
       logger("CONNECT", decision.host ?? "-", "refuse", decision.reason);
@@ -543,6 +621,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const listenHost = process.env.AGY_BROKER_HOST ?? "0.0.0.0";
   const tokenFile = process.env.AGY_BROKER_TOKEN_FILE ?? "/run/secrets/agy-broker/token.json";
   const egressProxy = egressProxyFromEnv();
+  const callerSecret = callerSecretFromFile(process.env.AGY_BROKER_CALLER_SECRET_FILE ?? "/run/secrets/agy-broker-caller/secret");
   const server = createBroker({
     readToken: () => JSON.parse(readFileSync(tokenFile, "utf8")),
     tlsOptions: {
@@ -554,9 +633,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     logHeaderNames: (process.env.AGY_BROKER_LOG_HEADER_NAMES ?? "1") === "1",
     allowlist: parseHeaderList(process.env.AGY_BROKER_FORWARD_HEADERS),
     egressProxy,
+    callerSecret,
   });
   // All addresses: the runner connects through a Service. The NetworkPolicy
-  // decides who can connect (see the top of this file).
+  // and the caller secret decide who can connect (see the top of this file).
   server.listen(port, listenHost, () => log(`listening on ${listenHost}:${port}`));
   // A token or upstream error must never stop the broker. The request
   // handlers catch their errors; this catches one that they miss. Any other
