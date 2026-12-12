@@ -120,13 +120,32 @@ The runner itself:
     every start, `agy-acp` points `$GEMINI_HOME/config/skills` at the run's
     `$HOME/.gemini/skills`. Without that directory it removes the link, so a
     run never sees an older run's skills. A real directory at that path is
-    left alone. `GEMINI_HOME` is shared, so with two agy runs at once the
-    last start wins. The slot below prevents that.
-  - One agy run at a time (DIL-1187). The runs share `GEMINI_HOME` and one
-    Gemini quota, so `agy-acp` takes a slot before it changes a file in
-    `GEMINI_HOME`, and keeps it until the server ends. The number of slots
-    is `max-concurrent` in the agy mount
-    (`/etc/paperclip-runner/agy/max-concurrent`), 1 to 16, default 1.
+    left alone. Each agent has its own `GEMINI_HOME` (below), so two agents
+    at once do not change each other's link.
+  - One `GEMINI_HOME` per agent (DIL-1187):
+    `/home/node/.antigravity/agents/<PAPERCLIP_AGENT_ID>`. The token file,
+    `settings.json`, the CA bundle, the skills link, transcripts and
+    conversations go there. agy 1.4.3 keeps everything under
+    `GEMINI_HOME` (`acp_server/paths.py`), and it onboards at every start, so
+    nothing must be shared between agents. Paperclip sets
+    `PAPERCLIP_AGENT_ID` for every run (`buildPaperclipEnv`,
+    `packages/adapter-utils/src/server-utils.ts:3308`; the ACP engine,
+    `acpx-engine/execute.ts:2025`; the sandbox launch keeps it,
+    `remote-execution-env.ts:31-49`). Without an id that is a lowercase
+    UUID, `agy-acp` exits 69 and does not fall back to a shared home. A
+    `GEMINI_HOME` from the caller is ignored (`AGY_HOME_ROOT` changes the
+    root, for tests). One run per agent at a time comes from Paperclip: set
+    `heartbeat.maxConcurrentRuns` to 1 on each agy agent.
+  - The old shared files directly in `/home/node/.antigravity`
+    (`antigravity-acp/`, `config/`, `ca-bundle.crt`) stay, and no run reads
+    them any more. Delete them by hand when the transcripts are not needed. A
+    Paperclip session that resumes an older conversation does not find it in
+    the new home; Paperclip then starts a fresh session.
+  - A slot cap for agy runs (DIL-1187): the runs share one Gemini quota.
+    `agy-acp` takes a slot before it changes a file in `GEMINI_HOME`, and
+    keeps it until the server ends. The number of slots is `max-concurrent`
+    in the agy mount (`/etc/paperclip-runner/agy/max-concurrent`), 1 to 16,
+    default 3.
     The lock files are `/usr/local/lib/agy-acp/slots/1` to `16`. root owns
     them, and the wrapper opens them read-only, so an agent cannot plant or
     replace them. An agent can still hold one: the limit is cooperative.
@@ -139,7 +158,10 @@ The runner itself:
       `packages/adapter-utils/src/acpx-engine/constants.ts:13`), and the
       wait counts against it. Above about 45 s the handshake times out
       first. A waiter whose parent (the process-session wrapper) is gone
-      exits 129.
+      exits 129. Paperclip retries such a run once, about 30 s later
+      (`acpx_session_init_failed` is a "default" failure,
+      `server/src/services/recovery/service.ts:599`), and then blocks the
+      issue. A real queue is DIL-1192.
     - The wrapper does not `exec` the server: the shell keeps the lock, and
       the server starts with the lock's descriptor closed, so a process
       that a run leaves behind does not keep the slot. The shell sends
@@ -172,11 +194,11 @@ The runner itself:
     direct, as for the other engines.
   - An agent can still send prompts through the broker. It cannot read the
     real token or reach other Google APIs.
-  - `GEMINI_HOME` defaults to `/home/node/.antigravity`. It must not be under
-    `HOME`, because Paperclip points `HOME` at a new directory for each remote
-    run. The server keeps transcripts and conversation databases there, so
-    that directory grows. Every agent can read and change it, transcripts
-    included.
+  - The agent homes are under `/home/node/.antigravity`. They must not be
+    under `HOME`, because Paperclip points `HOME` at a new directory for each
+    remote run. The server keeps transcripts and conversation databases
+    there, so those directories grow. Every agent can read and change every
+    agent's home, transcripts included (one user).
   - The server ignores the agent's model (Paperclip sends it as
     `GEMINI_MODEL`). Set `AGY_ACP_DEFAULT_MODEL` in the agent's env instead,
     for example `gemini-4-neon-high`.
