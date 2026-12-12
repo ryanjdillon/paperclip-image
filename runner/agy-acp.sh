@@ -3,9 +3,11 @@
 # `agy-acp` (DIL-963). The server signs in to Google through the agy-broker
 # (runner/agy-broker), which keeps the real token in its own pod (DIL-973).
 # The runner reaches it through its Service. A NetworkPolicy admits only the
-# runner pods from the cluster (and kube-router admits the broker node's own
-# processes). An agent cannot take over the address, as it could on the
-# shared loopback of a sidecar.
+# runner pods from the cluster, but kube-router also admits the broker node's
+# own processes, so the broker also wants a caller secret (DIL-989). Only the
+# runner mounts it. This wrapper puts it into the proxy URL, and sends it as
+# Proxy-Authorization on its own request. An agent cannot take over the
+# address, as it could on the shared loopback of a sidecar.
 # This wrapper gives the server only dummy credentials, sends its traffic
 # through the broker, and makes it trust the broker's CA.
 #
@@ -22,12 +24,39 @@ set -eu
 real=@AGY_REAL@
 broker=${AGY_BROKER_URL:-http://agy-broker.paperclip-agents.svc.cluster.local:8787}
 ca=${AGY_BROKER_CA:-/etc/paperclip-runner/agy/ca.crt}
+caller_secret_file=${AGY_BROKER_CALLER_SECRET:-/run/secrets/agy-broker-caller/secret}
 GEMINI_HOME=${GEMINI_HOME:-/home/node/.antigravity}
 
 if [ ! -r "$ca" ]; then
   echo "agy-acp: the broker CA $ca is missing" >&2
   exit 69
 fi
+# The caller secret: hex only, so that it goes into a URL unchanged. It is
+# read with builtins and never put on a command line, where every process on
+# the node could see it in /proc.
+caller_secret=
+if [ -r "$caller_secret_file" ]; then
+  IFS= read -r caller_secret <"$caller_secret_file" || true
+fi
+case $caller_secret in
+  '' | *[!0-9a-f]*)
+    echo "agy-acp: the broker caller secret $caller_secret_file is missing or not hex" >&2
+    exit 69
+    ;;
+esac
+# The broker URL with the secret as user info: agy's clients send it as
+# Proxy-Authorization on each CONNECT (checked with agy 1.4.3).
+case $broker in
+  *://*@*)
+    echo "agy-acp: AGY_BROKER_URL must not carry user info" >&2
+    exit 69
+    ;;
+  *://*) proxy="${broker%%://*}://agy:$caller_secret@${broker#*://}" ;;
+  *)
+    echo "agy-acp: AGY_BROKER_URL is not a URL" >&2
+    exit 69
+    ;;
+esac
 
 umask 077
 state="$GEMINI_HOME/antigravity-acp"
@@ -48,7 +77,10 @@ trap 'rm -f "$token_tmp" "$settings_tmp" "$bundle_tmp" "$skills_tmp"' EXIT
 # browser sign-in until the run times out. The files hold no secret: the
 # broker serves dummy tokens and public client IDs. --noproxy: this request
 # goes to the broker itself, never through a proxy that the caller has set.
-if ! curl -fsS --noproxy '*' --max-time 10 "$broker/dummy-credentials" >"$token_tmp"; then
+# The header goes in through curl's config on stdin, not its arguments.
+if ! printf 'header = "Proxy-Authorization: Basic %s"\n' \
+  "$(printf 'agy:%s' "$caller_secret" | base64 -w0)" \
+  | curl -fsS --noproxy '*' --max-time 10 -K - "$broker/dummy-credentials" >"$token_tmp"; then
   echo "agy-acp: the broker at $broker does not answer" >&2
   exit 69
 fi
@@ -89,8 +121,10 @@ AGY_ACP_FORCE_FILE_STORAGE=1
 # curl gets the same allowlist as under the other engines (DIL-993).
 # NODE_USE_ENV_PROXY=1 from /etc/profile (DIL-888) reaches this tree too, so
 # a Node process that agy starts also sends its HTTPS through the broker.
-HTTPS_PROXY=$broker
-https_proxy=$broker
+# The URL carries the caller secret, so these processes can use the broker
+# too. They run as the agent's user, which can read the secret file anyway.
+HTTPS_PROXY=$proxy
+https_proxy=$proxy
 # The runner's list from /etc/profile: cluster names stay direct, as for
 # the other engines, and the NetworkPolicy decides which of them a run
 # reaches. Through the broker they would go to agent-egress, which cannot

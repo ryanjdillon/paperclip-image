@@ -6,10 +6,15 @@ import {
   DUMMY_ACCESS_TOKEN, DUMMY_REFRESH_TOKEN, MAX_BODY_BYTES, createBroker, createTerminatedServer,
   MAX_HEADER_SETS, createTokenSource, dummyCredentials, forwardHeaders, isNetworkError, parseHeaderList, route,
   upstreamUrl, connectDecision, parseEgressProxy, DEFAULT_EGRESS_PROXY, egressProxyFromEnv,
+  CALLER_USER, callerSecretFromFile, createCallerCheck,
 } from "./agy-broker.mjs";
 
 const form = (fields) => new URLSearchParams(fields);
 const bearer = `Bearer ${DUMMY_ACCESS_TOKEN}`;
+// A test value for the caller secret (DIL-989), and the header that agy sends.
+const CALLER_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const basic = (text) => `Basic ${Buffer.from(text).toString("base64")}`;
+const AUTH = basic(`${CALLER_USER}:${CALLER_SECRET}`);
 
 test("oauth2: only a refresh of the dummy refresh token is answered", () => {
   const ok = route({ host: "oauth2.googleapis.com", method: "POST", path: "/token",
@@ -295,11 +300,11 @@ test("terminated server: oauth2 answers the dummy refresh with the dummy token o
 });
 
 test("broker: CONNECT is refused for ports other than 443", async () => {
-  const broker = createBroker({ readToken: () => ({}), tlsOptions: {}, fetchImpl: async () => new Response("x") });
+  const broker = createBroker({ readToken: () => ({}), tlsOptions: {}, fetchImpl: async () => new Response("x"), callerSecret: CALLER_SECRET });
   await new Promise((resolve) => broker.listen(0, "127.0.0.1", resolve));
   try {
     const reply = await new Promise((resolve, reject) => {
-      const s = net.connect(broker.address().port, "127.0.0.1", () => s.write("CONNECT cloudcode-pa.googleapis.com:80 HTTP/1.1\r\nHost: x\r\n\r\n"));
+      const s = net.connect(broker.address().port, "127.0.0.1", () => s.write(`CONNECT cloudcode-pa.googleapis.com:80 HTTP/1.1\r\nProxy-Authorization: ${AUTH}\r\nHost: x\r\n\r\n`));
       let data = "";
       s.on("data", (c) => { data += c; });
       s.on("end", () => resolve(data));
@@ -429,6 +434,7 @@ test("parseEgressProxy: default, empty and invalid values", () => {
 /** A stand-in for agent-egress: it allows the hosts in `allow` and echoes the tunnel. */
 async function fakeEgress({ allow = [], reply } = {}) {
   const requests = [];
+  const heads = [];
   const server = net.createServer((s) => {
     let head = "";
     const onData = (chunk) => {
@@ -438,6 +444,7 @@ async function fakeEgress({ allow = [], reply } = {}) {
       s.off("data", onData);
       const line = head.slice(0, head.indexOf("\r\n"));
       requests.push(line);
+      heads.push(head.slice(0, end));
       if (reply) { s.end(reply); return; }
       const host = line.split(" ")[1];
       if (!allow.includes(host)) { s.end("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"); return; }
@@ -450,13 +457,13 @@ async function fakeEgress({ allow = [], reply } = {}) {
     s.on("error", () => s.destroy());
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return { server, requests, proxy: { host: "127.0.0.1", port: server.address().port } };
+  return { server, requests, heads, proxy: { host: "127.0.0.1", port: server.address().port } };
 }
 
 /** Sends a CONNECT to the broker; resolves with the reply head and a function for the tunnel. */
-function connectThrough(port, authority, { payload } = {}) {
+function connectThrough(port, authority, { payload, auth = AUTH } = {}) {
   return new Promise((resolve, reject) => {
-    const s = net.connect(port, "127.0.0.1", () => s.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`));
+    const s = net.connect(port, "127.0.0.1", () => s.write(`CONNECT ${authority} HTTP/1.1\r\n${auth === null ? "" : `Proxy-Authorization: ${auth}\r\n`}Host: ${authority}\r\n\r\n`));
     let data = "";
     let sent = false;
     s.on("data", (c) => {
@@ -473,7 +480,7 @@ function connectThrough(port, authority, { payload } = {}) {
 async function startBroker(options) {
   const lines = [];
   const broker = createBroker({ readToken: () => ({}), tlsOptions: {}, fetchImpl: async () => new Response("x"),
-    logger: (...parts) => lines.push(parts.join(" ")), ...options });
+    logger: (...parts) => lines.push(parts.join(" ")), callerSecret: CALLER_SECRET, ...options });
   await new Promise((resolve) => broker.listen(0, "127.0.0.1", resolve));
   return { broker, lines, port: broker.address().port };
 }
@@ -505,7 +512,7 @@ test("broker: the Google hosts never go to the egress proxy", async () => {
   const egress = await fakeEgress({ allow: ["oauth2.googleapis.com:443"] });
   const { broker, port } = await startBroker({ egressProxy: egress.proxy });
   try {
-    const s = net.connect(port, "127.0.0.1", () => s.write("CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: x\r\n\r\n"));
+    const s = net.connect(port, "127.0.0.1", () => s.write(`CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nProxy-Authorization: ${AUTH}\r\nHost: x\r\n\r\n`));
     const data = await new Promise((resolve, reject) => {
       let d = "";
       s.on("data", (c) => { d += c; if (d.includes("\r\n\r\n")) { s.destroy(); resolve(d); } });
@@ -556,7 +563,7 @@ test("broker: a plain HTTP proxy request gets 403", async () => {
   const { broker, port } = await startBroker({ egressProxy: EGRESS });
   try {
     const reply = await new Promise((resolve, reject) => {
-      const s = net.connect(port, "127.0.0.1", () => s.write("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"));
+      const s = net.connect(port, "127.0.0.1", () => s.write(`GET http://example.com/ HTTP/1.1\r\nProxy-Authorization: ${AUTH}\r\nHost: example.com\r\nConnection: close\r\n\r\n`));
       let d = "";
       s.on("data", (c) => { d += c; });
       s.on("end", () => resolve(d));
@@ -650,7 +657,7 @@ test("broker: bytes after the CONNECT head reach the upstream", async () => {
   const { broker, port } = await startBroker({ egressProxy: egress.proxy });
   try {
     const data = await new Promise((resolve, reject) => {
-      const s = net.connect(port, "127.0.0.1", () => s.write("CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\nEARLY"));
+      const s = net.connect(port, "127.0.0.1", () => s.write(`CONNECT github.com:443 HTTP/1.1\r\nProxy-Authorization: ${AUTH}\r\nHost: github.com:443\r\n\r\nEARLY`));
       let d = "";
       s.on("data", (c) => { d += c; if (d.includes("echo:EARLY")) { s.destroy(); resolve(d); } });
       s.on("close", () => resolve(d));
@@ -671,7 +678,7 @@ test("broker: a large download followed by a clean close arrives whole", async (
   const { broker, port } = await startBroker({ egressProxy: egress.proxy });
   try {
     const received = await new Promise((resolve, reject) => {
-      const s = net.connect(port, "127.0.0.1", () => s.write("CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n"));
+      const s = net.connect(port, "127.0.0.1", () => s.write(`CONNECT github.com:443 HTTP/1.1\r\nProxy-Authorization: ${AUTH}\r\nHost: github.com:443\r\n\r\n`));
       const chunks = [];
       // A slow reader: the broker's side then holds bytes when the proxy
       // closes, and a destroy at that point would drop them.
@@ -688,4 +695,125 @@ test("broker: a large download followed by a clean close arrives whole", async (
     assert.equal(received.length - head.length, size);
     assert.ok(received.subarray(head.length).equals(payload));
   } finally { await broker.shutdown(); egress.close(); }
+});
+
+// Caller authentication (DIL-989).
+
+test("createCallerCheck: only Basic agy:<secret> passes; the scheme is case insensitive", () => {
+  const check = createCallerCheck(CALLER_SECRET);
+  assert.equal(check(AUTH), true);
+  // agy's Python clients send "basic"; its other clients send "Basic".
+  assert.equal(check(AUTH.replace("Basic", "basic")), true);
+  assert.equal(check(AUTH.replace("Basic", "BASIC")), true);
+  for (const header of [
+    undefined, "", "Basic", "Basic ", `Bearer ${CALLER_SECRET}`,
+    basic(`${CALLER_USER}:${CALLER_SECRET.slice(1)}`), basic(`${CALLER_USER}:${CALLER_SECRET}x`),
+    basic(`other:${CALLER_SECRET}`), basic(CALLER_SECRET), basic(`${CALLER_USER}:`),
+    `${AUTH} extra`, `${AUTH},${AUTH}`, ["a", "b"],
+  ]) assert.equal(check(header), false, String(header));
+});
+
+test("createCallerCheck: without a usable secret, every header fails", () => {
+  for (const secret of [null, undefined, "", "short", 42]) {
+    const check = createCallerCheck(secret);
+    assert.equal(check(AUTH), false);
+    assert.equal(check(basic(`${CALLER_USER}:${secret}`)), false);
+  }
+});
+
+test("callerSecretFromFile: first line, trimmed; missing or short means null, with a log line and no value", () => {
+  const lines = [];
+  const logger = (...parts) => lines.push(parts.join(" "));
+  assert.equal(callerSecretFromFile("/s", { read: () => `${CALLER_SECRET}\n`, logger }), CALLER_SECRET);
+  assert.equal(callerSecretFromFile("/s", { read: () => `  ${CALLER_SECRET}  \nsecond\n`, logger }), CALLER_SECRET);
+  assert.deepEqual(lines, []);
+  const missing = () => { throw Object.assign(new Error("nope"), { code: "ENOENT" }); };
+  assert.equal(callerSecretFromFile("/s", { read: missing, logger }), null);
+  assert.equal(callerSecretFromFile("/s", { read: () => "abc123\n", logger }), null);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /not readable \(ENOENT\); every caller gets 407/);
+  assert.match(lines[1], /shorter than 32 characters/);
+  assert.ok(!lines.some((l) => l.includes("abc123")));
+});
+
+/** Sends one raw request to the broker and resolves with the whole reply. */
+function rawRequest(port, text) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(port, "127.0.0.1", () => s.write(text));
+    let d = "";
+    s.on("data", (c) => { d += c; });
+    s.on("end", () => resolve(d));
+    s.on("close", () => resolve(d));
+    s.on("error", reject);
+  });
+}
+
+test("broker: a CONNECT without a valid caller credential gets 407 and goes nowhere", async () => {
+  const egress = await fakeEgress({ allow: ["github.com:443"] });
+  const { broker, lines, port } = await startBroker({ egressProxy: egress.proxy });
+  try {
+    for (const [authority, auth] of [
+      ["github.com:443", null], ["github.com:443", basic(`${CALLER_USER}:wrong`)],
+      ["cloudcode-pa.googleapis.com:443", null], ["oauth2.googleapis.com:443", basic("x:y")],
+    ]) {
+      const data = await connectThrough(port, authority, { auth, payload: "ping" });
+      assert.match(data, /^HTTP\/1\.1 407 Proxy Authentication Required\r\n/);
+      assert.match(data, /\r\nproxy-authenticate: Basic realm="agy-broker"\r\n/);
+      assert.ok(!data.includes("echo:ping"));
+    }
+    assert.deepEqual(egress.requests, []);
+    assert.equal(lines.filter((l) => l.endsWith("refuse no valid caller credential")).length, 4);
+    assert.ok(lines.some((l) => l === "CONNECT cloudcode-pa.googleapis.com refuse no valid caller credential"));
+  } finally { await broker.shutdown(); egress.server.close(); }
+});
+
+test("broker: without a caller secret, a CONNECT with any credential gets 407", async () => {
+  const { broker, port } = await startBroker({ callerSecret: null });
+  try {
+    assert.match(await connectThrough(port, "github.com:443"), /^HTTP\/1\.1 407 /);
+  } finally { await broker.shutdown(); }
+});
+
+test("broker: /healthz is open; /dummy-credentials and other paths need the caller credential", async () => {
+  const real = { client_id: "cid", client_secret: "public", refresh_token: "REAL-REFRESH", scopes: ["s"] };
+  const { broker, lines, port } = await startBroker({ readToken: () => real });
+  try {
+    const get = (path, auth) => rawRequest(port,
+      `GET ${path} HTTP/1.1\r\nHost: x\r\n${auth ? `Proxy-Authorization: ${auth}\r\n` : ""}Connection: close\r\n\r\n`);
+    assert.match(await get("/healthz"), /^HTTP\/1\.1 200 [\s\S]*ok\n/);
+    for (const auth of [undefined, basic(`${CALLER_USER}:wrong`)]) {
+      const reply = await get("/dummy-credentials", auth);
+      assert.match(reply, /^HTTP\/1\.1 407 /);
+      assert.match(reply, /proxy-authenticate: Basic realm="agy-broker"/i);
+      assert.ok(!reply.includes("cid"));
+    }
+    // A Basic Authorization header, as curl sends for URL user info, is not enough.
+    assert.match(await rawRequest(port, `GET /dummy-credentials HTTP/1.1\r\nHost: x\r\nAuthorization: ${AUTH}\r\nConnection: close\r\n\r\n`), /^HTTP\/1\.1 407 /);
+    const ok = await get("/dummy-credentials", AUTH);
+    assert.match(ok, /^HTTP\/1\.1 200 /);
+    assert.ok(ok.includes('"refresh_token":"agy-broker-dummy-refresh-token"'));
+    assert.ok(!ok.includes("REAL-REFRESH"));
+    assert.match(await get("/other"), /^HTTP\/1\.1 407 /);
+    assert.match(await get("/other", AUTH), /^HTTP\/1\.1 404 /);
+    assert.match(await rawRequest(port, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"), /^HTTP\/1\.1 407 /);
+    assert.ok(lines.some((l) => l === "request refused: no valid caller credential: GET /dummy-credentials"));
+    assert.ok(lines.some((l) => l === "request refused: no valid caller credential: GET -"));
+  } finally { await broker.shutdown(); }
+});
+
+test("broker: the caller secret and header never reach the log", async () => {
+  const egress = await fakeEgress({ allow: ["github.com:443"] });
+  const { broker, lines, port } = await startBroker({ egressProxy: egress.proxy });
+  try {
+    await connectThrough(port, "github.com:443", { payload: "ping" });
+    await connectThrough(port, "github.com:443", { auth: basic(`${CALLER_USER}:${CALLER_SECRET.slice(2)}`) });
+    await rawRequest(port, `GET /dummy-credentials HTTP/1.1\r\nHost: x\r\nProxy-Authorization: ${AUTH}x\r\nConnection: close\r\n\r\n`);
+    const text = lines.join("\n");
+    for (const needle of [CALLER_SECRET, CALLER_SECRET.slice(2), AUTH.split(" ")[1], "Basic", "basic"]) {
+      assert.ok(!text.includes(needle), needle);
+    }
+    // The chained CONNECT carries no credential to agent-egress.
+    assert.deepEqual(egress.requests, ["CONNECT github.com:443 HTTP/1.1"]);
+    assert.ok(!egress.heads.some((h) => /proxy-authorization/i.test(h)));
+  } finally { await broker.shutdown(); egress.server.close(); }
 });
