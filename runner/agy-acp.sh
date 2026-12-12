@@ -97,9 +97,14 @@ esac
 slot_dir=/usr/local/lib/agy-acp/slots
 slots_file=${AGY_SLOTS_FILE:-/etc/paperclip-runner/agy/max-concurrent}
 slots=3
+# Only digits, 1 to 16 (a trailing newline is fine). Anything else, such
+# as "-3" or "1.5", gets a warning and the default.
 if [ -r "$slots_file" ]; then
-  n=$(tr -dc 0-9 <"$slots_file" | cut -c1-3)
-  if [ -n "$n" ] && [ "$n" -ge 1 ] && [ "$n" -le 16 ]; then
+  n=$(cat "$slots_file")
+  case $n in
+    '' | *[!0-9]* | ???*) n=0 ;;
+  esac
+  if [ "$n" -ge 1 ] && [ "$n" -le 16 ]; then
     slots=$n
   else
     echo "agy-acp: ignoring max-concurrent in $slots_file (want 1 to 16); using $slots" >&2
@@ -198,11 +203,15 @@ mv -f "$bundle_tmp" "$bundle"
 # GEMINI_HOME is the agent's own, so only a second run of the same agent
 # at once could change the link. Paperclip runs one at a time per agent
 # (heartbeat.maxConcurrentRuns 1).
-# A real directory at config/skills is left alone.
+# A real directory at config/skills goes: another agent (the same user)
+# could plant one there with its own skills. rm -rf does not follow links
+# inside it.
 mkdir -p "$GEMINI_HOME/config"
-if [ -e "$skills" ] && [ ! -L "$skills" ]; then
-  echo "agy-acp: $skills is not a link; leaving it" >&2
-elif case ${HOME:-} in /*) true ;; *) false ;; esac \
+if [ -d "$skills" ] && [ ! -L "$skills" ]; then
+  echo "agy-acp: $skills is a directory, not a link; replacing it" >&2
+  rm -rf -- "$skills"
+fi
+if case ${HOME:-} in /*) true ;; *) false ;; esac \
   && [ -d "$HOME/.gemini/skills" ]; then
   # A link that a killed start left behind would make ln fail.
   rm -f "$skills_tmp"
@@ -257,8 +266,28 @@ export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
 # lease (sandbox-ssh, stopProcessesScript).
 exec 3<&0
 child=
+pending=
+self_exe=$(readlink "/proc/$$/exe" 2>/dev/null || true)
+# send <signal>: to the server. sh loses a signal that reaches its child
+# between fork and exec (checked with dash 0.5), so wait until the child
+# is no longer this shell's program, at most 2 s.
+send() {
+  w=0
+  while [ "$w" -lt 40 ] && [ -n "$self_exe" ] \
+    && [ "$(readlink "/proc/$child/exe" 2>/dev/null || true)" = "$self_exe" ]; do
+    sleep 0.05
+    w=$((w + 1))
+  done
+  kill -"$1" "$child" 2>/dev/null || true
+}
+# A signal that comes before child is set is kept, and sent to the server as
+# soon as it has started.
 forward() {
-  [ -n "$child" ] && kill -"$1" "$child" 2>/dev/null || true
+  if [ -n "$child" ]; then
+    send "$1"
+  else
+    pending=$1
+  fi
 }
 trap 'forward TERM' TERM
 trap 'forward INT' INT
@@ -266,6 +295,9 @@ trap 'forward HUP' HUP
 /usr/local/bin/node /usr/local/lib/agy-acp/mcp-filter.mjs "$real" --uid= "$@" <&3 3<&- 9<&- &
 child=$!
 exec 3<&-
+if [ -n "$pending" ]; then
+  send "$pending"
+fi
 while :; do
   rc=0
   wait "$child" || rc=$?

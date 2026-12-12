@@ -69,13 +69,19 @@ check "source removed" none "$(run "$t/run2")"
 # No temporary link is left behind.
 left=$(find "$gh/config" -mindepth 1 -maxdepth 1 ! -name skills)
 check "no temporary files" "" "$left"
-# A real directory is left alone, and the server still starts.
-mkdir "$gh/config/skills"
-check "real directory" "dir" "$(run "$t/run1" 2>/dev/null)"
-if [ -L "$gh/config/skills" ] || [ ! -d "$gh/config/skills" ]; then
-  echo "FAIL: real directory was changed" >&2
-  fail=1
-fi
+# A real directory (another agent can plant one) is replaced by the run's
+# link. rm -rf does not follow a link inside it, so the link's target stays.
+rm -f "$gh/config/skills"
+mkdir -p "$gh/config/skills/planted" "$t/outside"
+printf 'keep\n' >"$t/outside/file"
+ln -s "$t/outside" "$gh/config/skills/planted/out"
+check "real directory replaced" "$t/run1/.gemini/skills" "$(run "$t/run1" 2>"$t/replace.err")"
+check "real directory says so" yes "$(grep -q 'replacing it' "$t/replace.err" && echo yes || echo no)"
+check "outside target kept" keep "$(cat "$t/outside/file" 2>/dev/null)"
+# A real directory and no skills for this run: the directory goes too.
+rm -f "$gh/config/skills"
+mkdir -p "$gh/config/skills/planted"
+check "real directory, no skills" none "$(run "$t/run3" 2>/dev/null)"
 
 # The caller secret (DIL-989). A second stub prints the proxy that the
 # server gets.

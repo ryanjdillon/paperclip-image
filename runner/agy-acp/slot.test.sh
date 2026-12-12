@@ -61,6 +61,12 @@ sed -e "s|^real=.*|real=$t/stub|" -e "s|^slot_dir=.*|slot_dir=$t/slots|" "$wrapp
 chmod 755 "$t/agy-acp"
 grep -qx "real=$t/stub" "$t/agy-acp"
 grep -qx "slot_dir=$t/slots" "$t/agy-acp"
+# A copy that sends itself TERM after the forwarding traps are set and
+# before the server starts: the window where a signal must not be lost.
+sed "s|^trap 'forward HUP' HUP\$|&\\nkill -TERM \$\$|" "$t/agy-acp" >"$t/agy-acp-early-term"
+chmod 755 "$t/agy-acp-early-term"
+grep -qx 'kill -TERM \$\$' "$t/agy-acp-early-term"
+w=$t/agy-acp
 
 check() {
   if [ "$3" != "$2" ]; then
@@ -78,7 +84,7 @@ start() {
     AGY_BROKER_URL="file://$t/broker" AGY_BROKER_CA="$t/ca.crt" \
     AGY_BROKER_CALLER_SECRET="$t/secret" AGY_SLOTS_FILE="$t/max-concurrent" \
     AGY_TEST_DIR="$t/s" AGY_TEST_SLOTS="$t/slots" AGY_TEST_ID="$id" \
-    PAPERCLIP_AGENT_ID="$aid" "$@" "$t/agy-acp" 2>"$t/s/$id.err" &
+    PAPERCLIP_AGENT_ID="$aid" "$@" "$w" 2>"$t/s/$id.err" &
   pid=$!
   pids="$pids $pid"
 }
@@ -218,7 +224,43 @@ for conf in bad none; do
 done
 printf '1\n' >"$t/max-concurrent"
 
-# 8. A missing lock file stops the start with 69.
+# 8. A TERM between the traps and the server's start is not lost: the
+# server gets it, and the wrapper exits with the server's status.
+w=$t/agy-acp-early-term
+start m
+pm=$pid
+wait_rc "$pm"
+w=$t/agy-acp
+check "early TERM reaches the server" 143 "$st"
+check "no server left after the early TERM" absent "$([ -e "$t/s/m.started" ] && [ ! -e "$t/s/m.term" ] && echo running || echo absent)"
+start m2 AGY_SLOT_WAIT_MAX=0
+pm2=$pid
+wait_file "$t/s/m2.started" 15 || check "slot free after the early TERM" started missing
+: >"$t/s/m2.release"
+wait_rc "$pm2"
+
+# 9. max-concurrent must be digits only, 1 to 16; anything else gets a
+# warning and the default, 3.
+for v in -3 1.5 abc 17 0 '' ' 2' 2x 016; do
+  printf '%s\n' "$v" >"$t/max-concurrent"
+  rm -f "$t/s/v.err" "$t/s/v.started" "$t/s/v.release"
+  start v AGY_SLOT_WAIT_MAX=0
+  pv=$pid
+  wait_file "$t/s/v.started" 15 || check "start with max-concurrent '$v'" started missing
+  : >"$t/s/v.release"
+  wait_rc "$pv"
+  grep -q 'ignoring max-concurrent.*using 3' "$t/s/v.err" \
+    || check "max-concurrent '$v' is refused" "a warning" "$(cat "$t/s/v.err")"
+done
+printf '16\n' >"$t/max-concurrent"
+start v16 AGY_SLOT_WAIT_MAX=0
+wait_file "$t/s/v16.started" 15 || check "max-concurrent 16 starts" started missing
+check "max-concurrent 16 is accepted" "" "$(grep 'ignoring' "$t/s/v16.err" || true)"
+: >"$t/s/v16.release"
+wait_rc "$pid"
+printf '1\n' >"$t/max-concurrent"
+
+# 10. A missing lock file stops the start with 69.
 chmod 755 "$t/slots"
 rm -f "$t/slots/1"
 start l
