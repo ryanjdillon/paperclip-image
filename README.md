@@ -121,7 +121,35 @@ The runner itself:
     `$HOME/.gemini/skills`. Without that directory it removes the link, so a
     run never sees an older run's skills. A real directory at that path is
     left alone. `GEMINI_HOME` is shared, so with two agy runs at once the
-    last start wins. Today there is one Gemini agent with one run at a time.
+    last start wins. The slot below prevents that.
+  - One agy run at a time (DIL-1187). The runs share `GEMINI_HOME` and one
+    Gemini quota, so `agy-acp` takes a slot before it changes a file in
+    `GEMINI_HOME`, and keeps it until the server ends. The number of slots
+    is `max-concurrent` in the agy mount
+    (`/etc/paperclip-runner/agy/max-concurrent`), 1 to 16, default 1.
+    The lock files are `/usr/local/lib/agy-acp/slots/1` to `16`. root owns
+    them, and the wrapper opens them read-only, so an agent cannot plant or
+    replace them. An agent can still hold one: the limit is cooperative.
+    - A run that finds every slot busy waits up to 30 s
+      (`AGY_SLOT_WAIT_MAX` in the agent's env, 0 to 3600 s). Then it exits
+      75 before the server starts, with the reason on stderr, and the run
+      fails. The wait is short because Paperclip 2026.1117.0 gives the ACP
+      handshake (start, `initialize`, `session/new`) 60 s
+      (`ACPX_HANDSHAKE_TIMEOUT_MS`,
+      `packages/adapter-utils/src/acpx-engine/constants.ts:13`), and the
+      wait counts against it. Above about 45 s the handshake times out
+      first. A waiter whose parent (the process-session wrapper) is gone
+      exits 129.
+    - The wrapper does not `exec` the server: the shell keeps the lock, and
+      the server starts with the lock's descriptor closed, so a process
+      that a run leaves behind does not keep the slot. The shell sends
+      TERM, INT and HUP on to the server and exits with its status.
+    - Paperclip's process-session wrapper stops a session with TERM to
+      `agy-acp`, then KILL after 3 s. KILL frees the slot while the server
+      can still run for a moment. In the `ssh-sandbox` environment the end
+      of the lease then stops every process of the lease (TERM, then KILL).
+    - `runner/agy-acp/slot.test.sh` runs in the image build. It shows that
+      a second start waits until the first one ends.
   - The broker terminates TLS for `oauth2.googleapis.com` and the two
     `cloudcode-pa` hosts only. It swaps the dummy token for the real one on
     `v1internal` calls and refuses all other requests to those hosts. It does
