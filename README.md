@@ -120,7 +120,8 @@ The runner itself:
     every start, `agy-acp` points `$GEMINI_HOME/config/skills` at the run's
     `$HOME/.gemini/skills`. Without that directory it removes the link, so a
     run never sees an older run's skills. A real directory at that path is
-    left alone. Each agent has its own `GEMINI_HOME` (below), so two agents
+    removed and replaced, because another agent (the same user) can plant
+    one with its own skills. Each agent has its own `GEMINI_HOME` (below), so two agents
     at once do not change each other's link.
   - One `GEMINI_HOME` per agent (DIL-1187):
     `/home/node/.antigravity/agents/<PAPERCLIP_AGENT_ID>`. The token file,
@@ -145,7 +146,8 @@ The runner itself:
     `agy-acp` takes a slot before it changes a file in `GEMINI_HOME`, and
     keeps it until the server ends. The number of slots is `max-concurrent`
     in the agy mount (`/etc/paperclip-runner/agy/max-concurrent`), 1 to 16,
-    default 3.
+    default 3. Only digits count; another value (`-3`, `1.5`) gets a warning
+    and the default.
     The lock files are `/usr/local/lib/agy-acp/slots/1` to `16`. root owns
     them, and the wrapper opens them read-only, so an agent cannot plant or
     replace them. An agent can still hold one: the limit is cooperative.
@@ -165,7 +167,9 @@ The runner itself:
     - The wrapper does not `exec` the server: the shell keeps the lock, and
       the server starts with the lock's descriptor closed, so a process
       that a run leaves behind does not keep the slot. The shell sends
-      TERM, INT and HUP on to the server and exits with its status.
+      TERM, INT and HUP on to the server and exits with its status. A
+      signal that comes before the server starts is sent to it once it has
+      started (after its exec: sh loses a signal between fork and exec).
     - Paperclip's process-session wrapper stops a session with TERM to
       `agy-acp`, then KILL after 3 s. KILL frees the slot while the server
       can still run for a moment. In the `ssh-sandbox` environment the end
