@@ -174,16 +174,43 @@ RUN dir="/opt/antigravity/${AGY_ACP_VERSION}" \
  && chmod -R go-w,a+rX /opt/antigravity \
  && test -x "$dir/agy_acp_server.par" \
  && test -x "$dir/localharness_external" \
- && sed "s|@AGY_REAL@|$dir/agy_acp_server.par|" /tmp/agy-acp.sh >/usr/local/bin/agy-acp \
+ && sed -e "s|@AGY_REAL@|$dir/agy_acp_server.par|" -e "s|@AGY_KIND@|server|" \
+      /tmp/agy-acp.sh >/usr/local/bin/agy-acp \
  && chmod 755 /usr/local/bin/agy-acp \
+ && ! grep -q -e @AGY_REAL@ -e @AGY_KIND@ /usr/local/bin/agy-acp
+# The agy CLI (DIL-1173), started as `agy acp` by the same wrapper with the
+# kind cli, as /usr/local/bin/agy-cli-acp. Unlike the server, it offers the
+# Claude models of the account to Paperclip. The URL and the archive sha256
+# are the linux-x64 pins in Paperclip master
+# (packages/paperclip-runner/antigravity-distributions.json, 1.5.19). The
+# archive holds one static program, `antigravity`. The build does not start
+# it. Only agents with agentCommand agy-cli-acp use it.
+ARG AGY_CLI_BUILD=1.5.19-4821414830800896
+ARG AGY_CLI_SHA256=971a4aa707fb0886d4e1df5f1f50bad7b01aa492d0b1f13df4ea7402e96dae90
+RUN dir="/opt/antigravity-cli/${AGY_CLI_BUILD}" \
+ && curl -fsSL -o /tmp/agy-cli.tar.gz \
+      "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_CLI_BUILD}/linux-x64/cli_linux_x64.tar.gz" \
+ && echo "${AGY_CLI_SHA256}  /tmp/agy-cli.tar.gz" | sha256sum -c - \
+ && mkdir -p "$dir" \
+ && tar -xzf /tmp/agy-cli.tar.gz -C "$dir" antigravity \
+ && rm /tmp/agy-cli.tar.gz \
+ && chown -R root:root /opt/antigravity-cli \
+ && chmod -R go-w,a+rX /opt/antigravity-cli \
+ && test -x "$dir/antigravity" \
+ && sed -e "s|@AGY_REAL@|$dir/antigravity|" -e "s|@AGY_KIND@|cli|" \
+      /tmp/agy-acp.sh >/usr/local/bin/agy-cli-acp \
+ && chmod 755 /usr/local/bin/agy-cli-acp \
  && rm /tmp/agy-acp.sh \
- && ! grep -q @AGY_REAL@ /usr/local/bin/agy-acp
+ && ! grep -q -e @AGY_REAL@ -e @AGY_KIND@ /usr/local/bin/agy-cli-acp \
+ && grep -qx 'kind=cli' /usr/local/bin/agy-cli-acp
 # The filter in front of the server that removes the HTTP and SSE MCP
 # servers (runner/agy-acp, DIL-1006). Its tests run here, so a failed test fails the
 # build. skills.test.sh tests the wrapper's skills link (DIL-963) on a copy
 # of the installed wrapper, through the filter, with a stub server that
 # prints where the link points. slot.test.sh tests the wrapper's slot
-# (DIL-1187): a second start waits until the first one ends.
+# (DIL-1187): a second start waits until the first one ends. cli.test.sh
+# tests the cli kind (DIL-1173): the arguments, the environment and the
+# token file that agy-cli-acp gives the CLI.
 # The slot lock files (slots/1 to 16): root owns them and their directory,
 # and the wrapper opens them read-only, so an agent cannot plant or replace
 # them.
@@ -197,7 +224,10 @@ RUN cd /usr/local/lib/agy-acp \
  && chmod 755 /tmp/agy-stub \
  && sh skills.test.sh /usr/local/bin/agy-acp /tmp/agy-stub \
  && sh slot.test.sh /usr/local/bin/agy-acp \
- && rm -f mcp-filter.test.mjs skills.test.sh slot.test.sh /tmp/agy-stub \
+ && printf '#!/bin/sh\necho "$*"\necho "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-} ${AGY_CLI_DISABLE_AUTO_UPDATE:-} ${DBUS_SESSION_BUS_ADDRESS-unset}"\n' >/tmp/agy-cli-stub \
+ && chmod 755 /tmp/agy-cli-stub \
+ && sh cli.test.sh /usr/local/bin/agy-cli-acp /tmp/agy-cli-stub \
+ && rm -f mcp-filter.test.mjs skills.test.sh slot.test.sh cli.test.sh /tmp/agy-stub /tmp/agy-cli-stub \
  && chmod -R go-w,a+rX /usr/local/lib/agy-acp \
  && test "$(stat -c '%a %U %G' slots slots/1 slots/16)" = "$(printf '755 root root\n444 root root\n444 root root')" \
  && test ! -e slots/17
