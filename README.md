@@ -227,9 +227,26 @@ The runner itself:
     callback bridge. Paperclip sets `PAPERCLIP_API_URL` to the bridge in the
     sandbox and `PAPERCLIP_API_KEY` to the bridge token, and the prompt tells
     the agent to use curl. A live run on an issue posted a comment and set
-    the issue to done this way. agy's own tools, the shell included, are not
-    changed. The filter logs the names of the servers that it removes to
-    stderr, never their URLs or headers.
+    the issue to done this way. The filter logs the names of the servers
+    that it removes to stderr, never their URLs or headers.
+  - Gemini agents do not get the agy tools `schedule` (a timer or a cron
+    job) and `run_workflow` (DIL-1201). Each can start work which outlives
+    the run, and a run of one task has no use for them. `invoke_subagent`
+    is off too, unless the agent's environment has
+    `AGY_ACP_ALLOW_SUBAGENTS=1`: a sub-agent keeps the main context small.
+    The same filter adds the names to `_meta.antigravity.disabledTools` of
+    each session request, and logs the list to stderr at the start. The
+    server then removes the tools from the model's tool list. Without
+    `invoke_subagent` it also turns sub-agents off. agy's other tools, the
+    shell included, are not changed. The reasons:
+    - agy 1.4.3 allows `schedule` with no permission request: the SDK lists
+      it as a read-only tool. So no ACP permission mode stops it. A probe
+      run set a 60-minute timer under `approve-reads` (DIL-1169).
+    - Paperclip does not see work that a timer or a sub-agent starts after
+      the run.
+    - The key and the tool names are from the source of the 1.4.3 server
+      (`acp_server/tool_filter.py`, the SDK's `BuiltinTools`). Google does
+      not document them. Check them again with each new agy version.
 - pi runs through a slot cap (`/usr/local/bin/pi`, `runner/pi-slot.sh`): at
   most N pi processes at once on the runner, N from `max-concurrent` in the
   pi mount (`/etc/paperclip-runner/pi/`), 1 to 16, default 2. The pi agents
