@@ -10,77 +10,151 @@ const offered = (ids, current = ids[0]) => ({
   availableModels: ids.map((modelId) => ({ modelId, name: modelId })),
 });
 
-test("sets the model after session/new and then lets the answer through", () => {
+// A session model whose output and timers the test controls.
+function harness(options = {}) {
+  const client = [];
+  const server = [];
   const logs = [];
-  const m = createSessionModel(MODEL, (line) => logs.push(line));
-  m.fromClient(j({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w" } }));
-  const first = m.fromServer(answer(1, { sessionId: "s1", models: offered(["gemini-4-neon-high", MODEL]) }));
-  assert.deepEqual(first.toClient, []);
-  assert.equal(first.toServer.length, 1);
-  const request = JSON.parse(first.toServer[0]);
+  const timers = [];
+  const m = createSessionModel(MODEL, {
+    toClient: (line) => client.push(line),
+    toServer: (line) => server.push(line),
+    log: (line) => logs.push(line),
+    setTimer: (fn, ms) => { timers.push({ fn, ms, live: true }); return timers.length - 1; },
+    clearTimer: (i) => { if (timers[i]) timers[i].live = false; },
+    ...options,
+  });
+  const take = (list) => list.splice(0);
+  const fire = () => timers.filter((t) => t.live).forEach((t) => { t.live = false; t.fn(); });
+  return { m, client, server, logs, timers, take, fire };
+}
+const lastSet = (server) => JSON.parse(server.at(-1));
+const open = (m, id, method = "session/new", params = {}) =>
+  m.fromClient(j({ jsonrpc: "2.0", id, method, params }));
+
+test("sets the model after session/new and then lets the answer through", () => {
+  const h = harness();
+  open(h.m, 1, "session/new", { cwd: "/w" });
+  h.m.fromServer(answer(1, { sessionId: "s1", models: offered(["gemini-4-neon-high", MODEL]) }));
+  assert.deepEqual(h.client, []);
+  const request = lastSet(h.server);
   assert.equal(request.method, "session/set_model");
   assert.deepEqual(request.params, { sessionId: "s1", modelId: MODEL });
   assert.ok(request.id.startsWith(SET_MODEL_ID_PREFIX));
+  assert.equal(h.timers[0].ms, 30_000);
   // A notification that comes while the answer waits is held, in order.
   const note = j({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1" } });
-  assert.deepEqual(m.fromServer(note), { toClient: [], toServer: [] });
-  const done = m.fromServer(j({ jsonrpc: "2.0", id: request.id, result: {} }));
-  assert.equal(done.toClient.length, 2);
-  const forwarded = JSON.parse(done.toClient[0]);
+  h.m.fromServer(note);
+  assert.deepEqual(h.client, []);
+  h.m.fromServer(j({ jsonrpc: "2.0", id: request.id, result: {} }));
+  assert.equal(h.client.length, 2);
+  const forwarded = JSON.parse(h.client[0]);
   assert.equal(forwarded.id, 1);
   assert.equal(forwarded.result.models.currentModelId, MODEL);
-  assert.equal(done.toClient[1], note);
-  assert.ok(logs.some((line) => line.includes("gemini-4-neon-high")));
+  assert.equal(h.client[1], note);
+  assert.equal(h.timers[0].live, false);
+  assert.ok(h.logs.some((line) => line.includes("gemini-4-neon-high")));
 });
 
 test("uses the session id from the params of session/load", () => {
-  const m = createSessionModel(MODEL);
-  m.fromClient(j({ jsonrpc: "2.0", id: 7, method: "session/load", params: { sessionId: "old" } }));
-  const out = m.fromServer(answer(7, {}));
-  assert.equal(JSON.parse(out.toServer[0]).params.sessionId, "old");
+  const h = harness();
+  open(h.m, 7, "session/load", { sessionId: "old" });
+  h.m.fromServer(answer(7, {}));
+  assert.equal(lastSet(h.server).params.sessionId, "old");
+  assert.ok(h.logs.some((line) => line.includes("offers no model list")));
 });
 
 test("fails the session request when the CLI does not offer the model", () => {
-  const m = createSessionModel(MODEL);
-  m.fromClient(j({ jsonrpc: "2.0", id: 2, method: "session/new", params: {} }));
-  const out = m.fromServer(answer(2, { sessionId: "s2", models: offered(["gemini-4-neon-high"]) }));
-  assert.deepEqual(out.toServer, []);
-  const error = JSON.parse(out.toClient[0]);
+  const h = harness();
+  open(h.m, 2);
+  h.m.fromServer(answer(2, { sessionId: "s2", models: offered(["gemini-4-neon-high"]) }));
+  assert.deepEqual(h.server, []);
+  const error = JSON.parse(h.client[0]);
   assert.equal(error.id, 2);
   assert.match(error.error.message, /does not offer model claude-opus-5-5-medium/);
 });
 
 test("fails the session request when the CLI refuses set_model", () => {
-  const m = createSessionModel(MODEL);
-  m.fromClient(j({ jsonrpc: "2.0", id: 3, method: "session/new", params: {} }));
-  const { toServer } = m.fromServer(answer(3, { sessionId: "s3" }));
-  const setId = JSON.parse(toServer[0]).id;
-  const out = m.fromServer(j({ jsonrpc: "2.0", id: setId, error: { code: -32602, message: "unknown model" } }));
-  const error = JSON.parse(out.toClient[0]);
+  const h = harness();
+  open(h.m, 3);
+  h.m.fromServer(answer(3, { sessionId: "s3" }));
+  const setId = lastSet(h.server).id;
+  h.m.fromServer(j({ jsonrpc: "2.0", id: setId, error: { code: -32602, message: "unknown model" } }));
+  const error = JSON.parse(h.client[0]);
   assert.equal(error.id, 3);
   assert.match(error.error.message, /refused model .*unknown model/);
 });
 
 test("passes other lines and error answers through unchanged", () => {
-  const m = createSessionModel(MODEL);
+  const h = harness();
   const other = answer(9, { stopReason: "end_turn" });
-  assert.deepEqual(m.fromServer(other), { toClient: [other], toServer: [] });
-  m.fromClient(j({ jsonrpc: "2.0", id: 4, method: "session/new", params: {} }));
+  h.m.fromServer(other);
+  open(h.m, 4);
   const failed = j({ jsonrpc: "2.0", id: 4, error: { code: -32000, message: "auth" } });
-  assert.deepEqual(m.fromServer(failed), { toClient: [failed], toServer: [] });
-  assert.deepEqual(m.fromServer("not json"), { toClient: ["not json"], toServer: [] });
+  h.m.fromServer(failed);
+  h.m.fromServer("not json");
+  assert.deepEqual(h.client, [other, failed, "not json"]);
+  assert.deepEqual(h.server, []);
 });
 
-test("a client prompt with the same id as a set_model request is not taken for it", () => {
-  const m = createSessionModel(MODEL);
-  m.fromClient(j({ jsonrpc: "2.0", id: 5, method: "session/new", params: {} }));
-  const { toServer } = m.fromServer(answer(5, { sessionId: "s5" }));
-  const setId = JSON.parse(toServer[0]).id;
+test("a client answer with a numeric id is not taken for a set_model answer", () => {
+  const h = harness();
+  open(h.m, 5);
+  h.m.fromServer(answer(5, { sessionId: "s5" }));
+  const setId = lastSet(h.server).id;
   assert.equal(typeof setId, "string");
   const numeric = answer(1, {});
-  assert.deepEqual(m.fromServer(numeric), { toClient: [], toServer: [] });
-  const done = m.fromServer(j({ jsonrpc: "2.0", id: setId, result: {} }));
-  assert.deepEqual(done.toClient.slice(1), [numeric]);
+  h.m.fromServer(numeric);
+  assert.deepEqual(h.client, []);
+  h.m.fromServer(j({ jsonrpc: "2.0", id: setId, result: {} }));
+  assert.deepEqual(h.client.slice(1), [numeric]);
+});
+
+test("two session answers back to back both get the model", () => {
+  const h = harness();
+  open(h.m, 10);
+  open(h.m, 11);
+  h.m.fromServer(answer(10, { sessionId: "a" }));
+  h.m.fromServer(answer(11, { sessionId: "b" }));
+  assert.equal(h.server.length, 1);
+  assert.equal(lastSet(h.server).params.sessionId, "a");
+  h.m.fromServer(j({ jsonrpc: "2.0", id: lastSet(h.server).id, result: {} }));
+  // The first answer goes out; the second waits for its own set_model.
+  assert.deepEqual(h.client.map((line) => JSON.parse(line).id), [10]);
+  assert.equal(h.server.length, 2);
+  assert.equal(lastSet(h.server).params.sessionId, "b");
+  h.m.fromServer(j({ jsonrpc: "2.0", id: lastSet(h.server).id, result: {} }));
+  assert.deepEqual(h.client.map((line) => JSON.parse(line).id), [10, 11]);
+});
+
+test("a set_model with no answer fails its session after the timeout", () => {
+  const h = harness();
+  open(h.m, 12);
+  h.m.fromServer(answer(12, { sessionId: "s12" }));
+  const setId = lastSet(h.server).id;
+  const permission = j({ jsonrpc: "2.0", id: 0, method: "session/request_permission", params: {} });
+  h.m.fromServer(permission);
+  h.fire();
+  const error = JSON.parse(h.client[0]);
+  assert.equal(error.id, 12);
+  assert.match(error.error.message, /did not answer set_model/);
+  assert.equal(h.client[1], permission);
+  // A late answer is dropped.
+  h.m.fromServer(j({ jsonrpc: "2.0", id: setId, result: {} }));
+  assert.equal(h.client.length, 2);
+  assert.ok(h.logs.some((line) => line.includes("late set_model answer")));
+});
+
+test("a held server request does not block the set_model answer", () => {
+  const h = harness();
+  open(h.m, 13);
+  h.m.fromServer(answer(13, { sessionId: "s13" }));
+  const setId = lastSet(h.server).id;
+  const permission = j({ jsonrpc: "2.0", id: 0, method: "session/request_permission", params: {} });
+  h.m.fromServer(permission);
+  h.m.fromServer(j({ jsonrpc: "2.0", id: setId, result: {} }));
+  assert.equal(JSON.parse(h.client[0]).id, 13);
+  assert.equal(h.client[1], permission);
 });
 
 test("the filter process sets the model through a real pipe", async () => {
