@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build-time tests for the cli kind of agy-acp.sh (DIL-1173). The Dockerfile
 # runs this on a copy of the installed agy-cli-acp whose real program is a
-# stub. The stub prints its arguments and the environment that the CLI
-# reads. A file:// broker URL stands in for the broker:
+# stub. The stub prints its arguments, the environment that the CLI
+# reads, and the model that the filter sets (AGY_SESSION_MODEL). A file:// broker URL stands in for the broker:
 #   cli.test.sh <wrapper> <stub>
 set -eu
 
@@ -44,6 +44,9 @@ check() {
 out=$(run extra)
 check "arguments" "acp --gemini-dir $gh --disable-telemetry extra" "$(printf '%s\n' "$out" | sed -n 1p)"
 check "file token storage" "1 1 unset" "$(printf '%s\n' "$out" | sed -n 2p)"
+check "no model: no session model" "" "$(printf '%s\n' "$out" | sed -n 3p)"
+out=$(GEMINI_MODEL=claude-opus-5-5-medium run)
+check "model: session model" claude-opus-5-5-medium "$(printf '%s\n' "$out" | sed -n 3p)"
 check "token file" \
   '{"token":{"access_token":"expired","token_type":"Bearer","refresh_token":"agy-broker-dummy-refresh-token","expiry":"2000-01-01T00:00:00Z"},"auth_method":"consumer"}' \
   "$(cat "$gh/antigravity-cli/antigravity-oauth-token")"

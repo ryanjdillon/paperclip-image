@@ -262,6 +262,13 @@ The runner itself:
     `antigravity-cli/antigravity-oauth-token` in the CLI's format, with an
     expired access token, and sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and
     `AGY_CLI_DISABLE_AUTO_UPDATE=1`. The CLI gets no other credential.
+  - Model: Paperclip passes a `gemini_local` agent's model only as
+    `GEMINI_MODEL`, which the CLI does not read. The wrapper gives it to the
+    filter as `AGY_SESSION_MODEL`. The filter
+    (`runner/agy-acp/session-model.mjs`) sends `session/set_model` after
+    each session request, and logs the model ids that the CLI offers. When
+    the CLI does not offer the model or refuses it, the session request
+    fails, so the run does not use the default model with no notice.
   - Not yet checked live: that the broker's HTTP/1.1 path serves the CLI;
     the Google hosts outside the broker that the CLI calls; and whether the
     CLI honours the filter's `disabledTools`. Use it for a probe agent

@@ -269,12 +269,22 @@ fi
 trap - EXIT
 
 AGY_ACP_FORCE_FILE_STORAGE=1
-# The CLI's names for the same (Paperclip antigravity-models.test.ts): a
-# token file, not the keyring, and no update of the pinned build. Without
-# a D-Bus session the CLI uses the file anyway.
-AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
-AGY_CLI_DISABLE_AUTO_UPDATE=1
-unset DBUS_SESSION_BUS_ADDRESS
+if [ "$kind" = cli ]; then
+  # The CLI's names for the same (Paperclip antigravity-models.test.ts): a
+  # token file, not the keyring, and no update of the pinned build. Without
+  # a D-Bus session the CLI uses the file anyway.
+  AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+  AGY_CLI_DISABLE_AUTO_UPDATE=1
+  export AGY_CLI_FORCE_FILE_TOKEN_STORAGE AGY_CLI_DISABLE_AUTO_UPDATE
+  unset DBUS_SESSION_BUS_ADDRESS
+  # Paperclip passes the agent's model only as GEMINI_MODEL, which the CLI
+  # does not read. The filter sets it on each session (session-model.mjs).
+  # Without a model the CLI keeps its default.
+  if [ -n "${GEMINI_MODEL:-}" ]; then
+    AGY_SESSION_MODEL=$GEMINI_MODEL
+    export AGY_SESSION_MODEL
+  fi
+fi
 # The broker is the proxy for the server and for every process it starts,
 # the commands that it runs for an agent included. The server reads its
 # proxy only from the environment, so its children inherit it. The broker
@@ -296,9 +306,8 @@ no_proxy=$NO_PROXY
 HTTPLIB2_CA_CERTS=$bundle
 SSL_CERT_FILE=$bundle
 REQUESTS_CA_BUNDLE=$bundle
-export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE AGY_CLI_FORCE_FILE_TOKEN_STORAGE \
-  AGY_CLI_DISABLE_AUTO_UPDATE HTTPS_PROXY https_proxy NO_PROXY no_proxy \
-  HTTPLIB2_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE
+export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
+  no_proxy HTTPLIB2_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE
 # --uid= is the argument list that Paperclip 2026.1117.0 pins for the linux
 # server builds (antigravity-distributions.json). Google does not document
 # it; keep it with the pin. The CLI gets the arguments that Paperclip gives
