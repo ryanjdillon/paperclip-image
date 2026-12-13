@@ -29,14 +29,15 @@ the check fails, the store is wiped; the exit status is non-zero, and the
 runner does not start, only if the wipe itself fails. Logs counts only, never
 paths or contents.
 
-The check has a time limit (NIX_STORE_CHECK_TIMEOUT, seconds, default 300),
-well under the pod's startup probe (600 s). A check that runs out is a check
-that did not complete, so the store is wiped, as for any other failure: the
-next start finds an empty store and is fast, so a large store cannot make the
-pod restart in a loop. Nothing is deleted on the start path: whatever goes
-(a wiped store, a stale trash, volume extras, unregistered store entries) is
-renamed into this start's trash directory, which a detached process deletes
-after sshd starts. Verifying only part of the store would not hold: a run can
+The check has a time limit (NIX_STORE_CHECK_TIMEOUT, seconds, default 300,
+at most 480), under the pod's startup probe (600 s). A check that runs out is
+a check that did not complete, so the store is wiped, as for any other
+failure: the next start finds an empty store and is fast, so a large store
+cannot make the pod restart in a loop. The only deletion before sshd is
+`nix store delete` of failing paths, inside the time limit. Everything else
+that goes (a wiped store, a stale trash, volume extras, unregistered store
+entries) is renamed into this start's trash directory, which a detached
+process deletes after sshd starts. The volume's `lost+found` is left alone. Verifying only part of the store would not hold: a run can
 use any valid path in the store by name, so every path is checked or gone.
 """
 
@@ -60,20 +61,12 @@ DB = "/nix/var/nix/db"
 SCHEMA = "/usr/local/share/nix-store-check/schema.json"
 STORE_NAME = re.compile(r"^[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+$")
 NIX32 = "0123456789abcdfghijklmnpqrsvwxyz"
-
-
-def env_int(name, default):
-    """A positive integer from the environment, else the default: a bad value
-    must not crash the check (the runner would then not start)."""
-    try:
-        value = int(os.environ.get(name, default))
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
-GC_MB = env_int("NIX_STORE_GC_MB", 40000)
-TIMEOUT_S = env_int("NIX_STORE_CHECK_TIMEOUT", 300)
+# Set by main() from the environment (see env_int).
+GC_MB = 20000
+TIMEOUT_S = 300
+TIMEOUT_MAX_S = 480
+# Created by mkfs at the volume's root, usually owned by root.
+LOST_FOUND = "lost+found"
 
 # Nix sees the image's config and nothing a run could have planted.
 NIX_ENV = {
@@ -118,19 +111,40 @@ def nix(*args, stdin=None):
                           stdin=None if stdin is not None else subprocess.DEVNULL)
 
 
-def remove(path):
-    """Delete a file, symlink or tree without following symlinks. Every
-    directory is made accessible first: store paths are read-only, and a run
-    may have left a directory with no permissions at all."""
-    if not stat.S_ISDIR(os.lstat(path).st_mode):
-        os.unlink(path)
-        return
-    os.chmod(path, 0o700)
-    with os.scandir(path) as entries:
-        children = [e.path for e in entries]
-    for child in children:
-        remove(child)
-    os.rmdir(path)
+def env_int(name, default, maximum=None):
+    """A positive integer from the environment, else the default, capped at
+    `maximum`: a bad value must not crash the check (the runner would then
+    not start)."""
+    raw = os.environ.get(name)
+    try:
+        value = int(raw) if raw is not None else None
+    except ValueError:
+        value = None
+    if value is None or value <= 0:
+        log(f"{name} {'unset' if raw is None else 'invalid'}; using {default}")
+        return default
+    if maximum is not None and value > maximum:
+        log(f"{name} over {maximum}; using {maximum}")
+        return maximum
+    return value
+
+
+def purge(path):
+    """Delete a tree without following symlinks, at any depth, and go on past
+    errors. Every directory is made accessible first: store paths are
+    read-only, and a run may have left a directory with no permissions at
+    all. GNU chmod -R and rm -rf walk with directory descriptors (fts), so
+    neither path length nor depth limits them, and -R does not follow
+    symlinks."""
+    for cmd in (["chmod", "-R", "u+rwx", "--", path], ["rm", "-rf", "--", path]):
+        try:
+            result = subprocess.run(cmd, env=NIX_ENV, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, check=False)
+            if result.returncode != 0:
+                log(f"{cmd[0]} exited {result.returncode} while deleting a trash")
+        except Exception as exc:  # noqa: BLE001 - keep going
+            log(f"{cmd[0]} failed while deleting a trash ({type(exc).__name__})")
 
 
 def real_dir(path):
@@ -165,7 +179,7 @@ def wipe(reason, trash):
     os.chmod(NIX, 0o755)
     for name in os.listdir(NIX):
         src = os.path.join(NIX, name)
-        if src != trash.path:
+        if src != trash.path and name != LOST_FOUND:
             trash.add(src)
     log(f"{reason}; store wiped")
 
@@ -239,7 +253,7 @@ def clean_volume(trash):
     """
     # Includes the trash of an earlier start that died before purging it.
     for name in os.listdir(NIX):
-        if name in ("store", "var"):
+        if name in ("store", "var", LOST_FOUND):
             continue
         trash.add(os.path.join(NIX, name))
     for path in (STORE, "/nix/var", "/nix/var/nix", DB):
@@ -267,7 +281,8 @@ def check(trash):
         if os.path.lexists(STORE):
             raise Wipe("store without a database")
         return
-    used = du_mb(NIX)
+    # The store and its database only: a stale trash is not the store.
+    used = du_mb(STORE) + du_mb(DB)
     if used > GC_MB:
         raise Wipe(f"store is {used} MiB (over {GC_MB})")
     with open(SCHEMA) as f:
@@ -356,14 +371,22 @@ def build(db_root):
                            "--json", "--all").stdout)
     flat_p, tree_p, text_p = (r.stdout.strip() for r in (flat, tree, text))
     # The time limit kills a running Nix child and raises Timeout promptly.
+    pid_file = os.path.join(work, "pid")
     t0 = time.time()
     try:
         with deadline(1):
-            nix("sleep", "30")
+            nix("sh", "-c", f"echo $$ > {pid_file}; exec sleep 30")
         raise SystemExit("self-test: the time limit did not fire")
     except Timeout:
         pass
     assert time.time() - t0 < 5, "time limit fired late"
+    with open(pid_file) as f:
+        pid = int(f.read())
+    try:
+        os.kill(pid, 0)
+        raise SystemExit("self-test: the timed-out child is still running")
+    except ProcessLookupError:
+        pass
     assert infos[flat_p]["ca"].startswith("fixed:sha256:"), "flat ca format"
     assert infos[tree_p]["ca"].startswith("fixed:r:sha256:"), "recursive ca format"
     assert ca_ok(flat_p, infos[flat_p], db_root), "flat path not accepted"
@@ -381,11 +404,11 @@ def main():
         return 0
     if sys.argv[1:2] == ["--purge"]:
         for path in sys.argv[2:]:
-            try:
-                remove(path)
-            except OSError as exc:
-                log(f"could not delete a wiped store ({exc.strerror})")
+            purge(path)
         return 0
+    global GC_MB, TIMEOUT_S
+    GC_MB = env_int("NIX_STORE_GC_MB", GC_MB)
+    TIMEOUT_S = env_int("NIX_STORE_CHECK_TIMEOUT", TIMEOUT_S, TIMEOUT_MAX_S)
     try:
         trash = Trash()
         try:

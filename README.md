@@ -660,7 +660,7 @@ The runner itself:
   builds in `/nix/var/nix/builds` rather than `/tmp`, and garbage collection
   when the volume's filesystem has under 10 GiB free. At every start, before
   sshd, the store is checked (see Limits); over `NIX_STORE_GC_MB` (default
-  40000) it is emptied instead. Without a writable `/nix`, nix is unavailable
+  20000) it is emptied instead. Without a writable `/nix`, nix is unavailable
   and everything else works.
 - Install hygiene: npm (and pnpm) skip dependency install scripts
   (`ignore-scripts`, in the global npmrc and the profile); a run opts in per
@@ -713,14 +713,20 @@ rebuilt when needed. Everything on the volume but the store and its database
 database does not know. Any problem with the check (an unreadable database,
 a symlink in place of a store directory, an error) wipes the store; only a
 failed wipe stops the runner. The check has a time limit,
-`NIX_STORE_CHECK_TIMEOUT` (default 300 s, well under the Deployment's 600 s
-startup probe); a check that runs out has not completed, so the store is
-wiped and the next start is fast instead of restarting in a loop. (About
-3 minutes was measured for 17 GB, so a store much above that is wiped at each
-start; set `NIX_STORE_GC_MB` so the store fits the limit.) Nothing large is
-deleted before sshd: a wiped store, stale trash and volume extras are renamed
-aside and deleted in the background. The whole store is checked, not a part:
-a run can use any path in the store by name. Between
+`NIX_STORE_CHECK_TIMEOUT` (default 300 s, at most 480 s, under the
+Deployment's 600 s startup probe); a check that runs out has not completed,
+so the store is wiped and the next start is fast instead of restarting in a
+loop. About 3 minutes was measured for 17 GB, so 300 s covers about 28 GB;
+the `NIX_STORE_GC_MB` default (20000) keeps the store under that, and a
+larger store is wiped at each start. Before sshd the check deletes only
+failing paths (`nix store delete`, inside the time limit). A wiped store,
+stale trash, volume extras and unregistered store entries are renamed aside
+and deleted in the background; the size check counts the store and its
+database only, and the volume's `lost+found` is left alone. The whole store
+is checked, not a part: a run can use any path in the store by name. One
+start-time step has no limit: the entrypoint's `rm -rf` of the home's Nix
+and Python config and caches (`~/.cache/nix` holds fetched flake inputs),
+which runs before the check. Between
 two starts runs share the store, so they are one trust domain until fresh
 pods per run. Nix's own binary is in the image and cannot be changed.
 
