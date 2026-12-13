@@ -20,11 +20,25 @@
 # from the caller is ignored. Every agent on the runner shares one user, so
 # every agent can still read and change every agent's directory, transcripts
 # included, also while a server runs. It holds no secret.
-# Installed as /usr/local/bin/agy-acp by the Dockerfile, which fills in the
-# real server.
+# Installed as /usr/local/bin/agy-acp (the server) and as
+# /usr/local/bin/agy-cli-acp (the CLI) by the Dockerfile, which fills in the
+# real program and its kind.
 set -eu
 
 real=@AGY_REAL@
+# server: the agy ACP server (agy_acp_server.par). cli: the agy CLI, started
+# as `agy acp` (DIL-1173). The server offers non-Gemini models only to a
+# short list of editors (acp_server/model_selection.py,
+# supports_third_party_models, in 1.4.3 and 1.5.2), so Paperclip gets
+# Gemini only. The CLI has no such list.
+kind=@AGY_KIND@
+case $kind in
+  server | cli) ;;
+  *)
+    echo "agy-acp: unknown kind $kind" >&2
+    exit 69
+    ;;
+esac
 broker=${AGY_BROKER_URL:-http://agy-broker.paperclip-agents.svc.cluster.local:8787}
 ca=${AGY_BROKER_CA:-/etc/paperclip-runner/agy/ca.crt}
 caller_secret_file=${AGY_BROKER_CALLER_SECRET:-/run/secrets/agy-broker-caller/secret}
@@ -163,9 +177,18 @@ while :; do
 done
 
 umask 077
-state="$GEMINI_HOME/antigravity-acp"
+# The CLI keeps its token in antigravity-cli/antigravity-oauth-token
+# (Paperclip antigravity-auth.ts ANTIGRAVITY_CLI_TOKEN_FILE).
+if [ "$kind" = cli ]; then
+  state="$GEMINI_HOME/antigravity-cli"
+  token_file=antigravity-oauth-token
+else
+  state="$GEMINI_HOME/antigravity-acp"
+  token_file=acp_token.json
+fi
 mkdir -p "$state"
-token_tmp="$state/.acp_token.json.$$"
+token_tmp="$state/.$token_file.$$"
+cli_tmp="$token_tmp.cli"
 settings_tmp="$state/.settings.json.$$"
 bundle="$GEMINI_HOME/ca-bundle.crt"
 bundle_tmp="$bundle.$$"
@@ -174,7 +197,7 @@ skills_tmp="$skills.$$"
 # A signal must run the EXIT trap, which removes the temporary files. sh
 # runs the EXIT trap on `exit`, but not when a signal kills it.
 trap 'exit 130' INT TERM HUP
-trap 'rm -f "$token_tmp" "$settings_tmp" "$bundle_tmp" "$skills_tmp"' EXIT
+trap 'rm -f "$token_tmp" "$cli_tmp" "$settings_tmp" "$bundle_tmp" "$skills_tmp"' EXIT
 
 # Rewritten before every start, so that the server starts from known files:
 # a missing or changed token file or setting makes the server wait for a
@@ -188,9 +211,32 @@ if ! printf 'header = "Proxy-Authorization: Basic %s"\n' \
   echo "agy-acp: the broker at $broker does not answer" >&2
   exit 69
 fi
-mv -f "$token_tmp" "$state/acp_token.json"
-printf '{"auth":{"type":"oauth-personal"}}\n' >"$settings_tmp"
-mv -f "$settings_tmp" "$state/settings.json"
+if [ "$kind" = cli ]; then
+  # The CLI's token format (Paperclip antigravity-auth.ts
+  # antigravityCliStoredTokenFromCanonical): the broker's dummy refresh
+  # token, and an access token that expired long ago, so that the CLI
+  # refreshes it through the broker at start.
+  if ! /usr/local/bin/node -e '
+    let s = "";
+    process.stdin.on("data", (d) => { s += d; }).on("end", () => {
+      const c = JSON.parse(s);
+      if (typeof c.refresh_token !== "string") process.exit(1);
+      process.stdout.write(JSON.stringify({
+        token: { access_token: "expired", token_type: "Bearer",
+          refresh_token: c.refresh_token, expiry: "2000-01-01T00:00:00Z" },
+        auth_method: "consumer",
+      }) + "\n");
+    });' <"$token_tmp" >"$cli_tmp"; then
+    echo "agy-acp: the broker's credentials have no refresh token" >&2
+    exit 69
+  fi
+  mv -f "$cli_tmp" "$token_tmp"
+fi
+mv -f "$token_tmp" "$state/$token_file"
+if [ "$kind" = server ]; then
+  printf '{"auth":{"type":"oauth-personal"}}\n' >"$settings_tmp"
+  mv -f "$settings_tmp" "$state/settings.json"
+fi
 cat /etc/ssl/certs/ca-certificates.crt "$ca" >"$bundle_tmp"
 mv -f "$bundle_tmp" "$bundle"
 # Skills. Paperclip copies the agent's skills to $HOME/.gemini/skills for
@@ -223,6 +269,12 @@ fi
 trap - EXIT
 
 AGY_ACP_FORCE_FILE_STORAGE=1
+# The CLI's names for the same (Paperclip antigravity-models.test.ts): a
+# token file, not the keyring, and no update of the pinned build. Without
+# a D-Bus session the CLI uses the file anyway.
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+AGY_CLI_DISABLE_AUTO_UPDATE=1
+unset DBUS_SESSION_BUS_ADDRESS
 # The broker is the proxy for the server and for every process it starts,
 # the commands that it runs for an agent included. The server reads its
 # proxy only from the environment, so its children inherit it. The broker
@@ -244,11 +296,16 @@ no_proxy=$NO_PROXY
 HTTPLIB2_CA_CERTS=$bundle
 SSL_CERT_FILE=$bundle
 REQUESTS_CA_BUNDLE=$bundle
-export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
-  no_proxy HTTPLIB2_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE
-# --uid= is the argument list that Paperclip pins for the linux builds
-# (antigravity-distributions.json). Google does not document it; keep it
-# with the pin.
+export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE AGY_CLI_FORCE_FILE_TOKEN_STORAGE \
+  AGY_CLI_DISABLE_AUTO_UPDATE HTTPS_PROXY https_proxy NO_PROXY no_proxy \
+  HTTPLIB2_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE
+# --uid= is the argument list that Paperclip 2026.1117.0 pins for the linux
+# server builds (antigravity-distributions.json). Google does not document
+# it; keep it with the pin. The CLI gets the arguments that Paperclip gives
+# it (antigravity-auth.ts): acp, --gemini-dir and --disable-telemetry. The
+# last one keeps it off play.googleapis.com, which the runner cannot reach.
+# The filter's disabledTools is the server's request field
+# (_meta.antigravity); whether the CLI honours it is not yet known (DIL-1173).
 # mcp-filter.mjs starts the server and removes the HTTP and SSE MCP servers
 # from the session requests. Paperclip sends its own servers on each run on
 # an issue; the runner cannot reach them, and agy stops without them
@@ -294,7 +351,12 @@ forward() {
 trap 'forward TERM' TERM
 trap 'forward INT' INT
 trap 'forward HUP' HUP
-/usr/local/bin/node /usr/local/lib/agy-acp/mcp-filter.mjs "$real" --uid= "$@" <&3 3<&- 9<&- &
+if [ "$kind" = cli ]; then
+  set -- "$real" acp --gemini-dir "$GEMINI_HOME" --disable-telemetry "$@"
+else
+  set -- "$real" --uid= "$@"
+fi
+/usr/local/bin/node /usr/local/lib/agy-acp/mcp-filter.mjs "$@" <&3 3<&- 9<&- &
 child=$!
 exec 3<&-
 if [ -n "$pending" ]; then

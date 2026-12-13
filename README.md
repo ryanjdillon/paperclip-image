@@ -247,6 +247,25 @@ The runner itself:
     - The key and the tool names are from the source of the 1.4.3 server
       (`acp_server/tool_filter.py`, the SDK's `BuiltinTools`). Google does
       not document them. Check them again with each new agy version.
+- The agy CLI (`agy-cli-acp`, DIL-1173), for a `gemini_local` agent with
+  `agentCommand: agy-cli-acp`. The same wrapper, `runner/agy-acp.sh`, starts
+  it with the kind `cli`, as `agy acp --gemini-dir $GEMINI_HOME
+  --disable-telemetry`. The build is upstream Paperclip's linux-x64 pin
+  (`antigravity-distributions.json`, 1.5.19), checked by sha256.
+  - Why: the ACP server (1.4.3 and 1.5.2) offers non-Gemini models only to
+    the editors in `supports_third_party_models`
+    (`acp_server/model_selection.py`). For Paperclip it drops Claude, and a
+    Claude model id falls back to the default Gemini model with no error.
+    The CLI has no such list.
+  - Sign-in: the same broker, caller secret, slot, home and skills link as
+    `agy-acp`. The wrapper writes the broker's dummy refresh token to
+    `antigravity-cli/antigravity-oauth-token` in the CLI's format, with an
+    expired access token, and sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and
+    `AGY_CLI_DISABLE_AUTO_UPDATE=1`. The CLI gets no other credential.
+  - Not yet checked live: that the broker's HTTP/1.1 path serves the CLI;
+    the Google hosts outside the broker that the CLI calls; and whether the
+    CLI honours the filter's `disabledTools`. Use it for a probe agent
+    only until the live probe passes.
 - pi runs through a slot cap (`/usr/local/bin/pi`, `runner/pi-slot.sh`): at
   most N pi processes at once on the runner, N from `max-concurrent` in the
   pi mount (`/etc/paperclip-runner/pi/`), 1 to 16, default 2. The pi agents
