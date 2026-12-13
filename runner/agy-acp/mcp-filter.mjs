@@ -148,9 +148,7 @@ export function main([server, ...args]) {
   process.stderr.write(`agy-acp: disabled built-in tools: ${JSON.stringify(disabled)}\n`);
   const model = process.env.AGY_SESSION_MODEL || "";
   const log = (text) => process.stderr.write(`${text}\n`);
-  const sessionModel = model ? createSessionModel(model, log) : undefined;
-  if (sessionModel) log(`agy-acp: session model: ${model}`);
-  child = spawn(server, args, { stdio: ["pipe", sessionModel ? "pipe" : "inherit", "inherit"] });
+  child = spawn(server, args, { stdio: ["pipe", model ? "pipe" : "inherit", "inherit"] });
   child.on("error", (err) => {
     process.stderr.write(`agy-acp: cannot start ${server}: ${err.message}\n`);
     process.exit(69);
@@ -158,25 +156,29 @@ export function main([server, ...args]) {
   // The server can close its input first. The next write then fails with
   // EPIPE; the exit handler below ends this process.
   child.stdin.on("error", () => {});
+  const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const toServer = (line) => {
     // The client can close its input while a set_model request waits.
     if (child.stdin.writableEnded || child.stdin.destroyed) return;
+    // Back-pressure: stop reading while the server's input is full.
     if (!child.stdin.write(`${line}\n`)) {
       input.pause();
       child.stdin.once("drain", () => input.resume());
     }
   };
-  if (sessionModel) {
+  let sessionModel;
+  if (model) {
+    log(`agy-acp: session model: ${model}`);
     // stdout is a pipe, which Node writes synchronously on Linux, so a line
     // is out before the exit below.
-    const output = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    output.on("line", (raw) => {
-      const { toClient, toServer: back } = sessionModel.fromServer(raw);
-      for (const line of toClient) process.stdout.write(`${line}\n`);
-      for (const line of back) toServer(line);
+    sessionModel = createSessionModel(model, {
+      toClient: (line) => process.stdout.write(`${line}\n`),
+      toServer,
+      log,
     });
+    const output = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    output.on("line", (raw) => sessionModel.fromServer(raw));
   }
-  const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   input.on("line", (raw) => {
     const { line, removed } = filterLine(raw, disabled);
     if (removed.length > 0) {
@@ -185,7 +187,6 @@ export function main([server, ...args]) {
       );
     }
     sessionModel?.fromClient(line);
-    // Back-pressure: stop reading while the server's input is full.
     toServer(line);
   });
   input.on("close", () => child.stdin.end());

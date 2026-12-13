@@ -33,9 +33,16 @@ export function offeredModels(result) {
   return list.map((model) => model?.modelId).filter((id) => typeof id === "string");
 }
 
-export function createSessionModel(model, log = () => {}) {
+// Sends lines through `toClient(line)` and `toServer(line)`. A set_model
+// request that gets no answer in `timeoutMs` fails its session request, and
+// the held lines go on; a late answer is dropped.
+export function createSessionModel(model, {
+  toClient, toServer, log = () => {}, timeoutMs = 30_000,
+  setTimer = setTimeout, clearTimer = clearTimeout,
+}) {
   const opened = new Map(); // client request id -> session id from the params
-  let waiting; // { answer, sessionId, setId, held: [] }
+  let waiting; // { answer, setId, timer }
+  let held = []; // server lines that came while an answer waits, in order
   let next = 1;
 
   function fromClient(line) {
@@ -54,42 +61,82 @@ export function createSessionModel(model, log = () => {}) {
     });
   }
 
-  // Returns { toClient, toServer }: the lines to send each way.
+  // Ends the wait with `first` for the client, then runs the held lines
+  // again: one of them can be the next session answer.
+  function release(first) {
+    clearTimer(waiting.timer);
+    waiting = undefined;
+    toClient(first);
+    const lines = held;
+    held = [];
+    for (const line of lines) fromServer(line);
+  }
+
   function fromServer(line) {
-    const message = parse(line);
     if (waiting) {
-      if (message && message.id === waiting.setId && message.method === undefined) {
-        const { answer, held } = waiting;
-        waiting = undefined;
-        const first = message.error
-          ? refuse(answer, `the CLI refused model ${model}: ${message.error.message ?? "no message"}`)
-          : JSON.stringify(answer);
-        return { toClient: [first, ...held], toServer: [] };
-      }
-      waiting.held.push(line);
-      return { toClient: [], toServer: [] };
+      held.push(line);
+      return;
     }
-    const key = message && message.method === undefined && message.id !== undefined
-      ? JSON.stringify(message.id) : undefined;
-    if (key === undefined || !opened.has(key)) return { toClient: [line], toServer: [] };
+    const message = parse(line);
+    const isAnswer = message && message.method === undefined && message.id !== undefined;
+    if (isAnswer && typeof message.id === "string" && message.id.startsWith(SET_MODEL_ID_PREFIX)) {
+      log(`agy-acp: dropped a late set_model answer (${message.id})`);
+      return;
+    }
+    const key = isAnswer ? JSON.stringify(message.id) : undefined;
+    if (key === undefined || !opened.has(key)) {
+      toClient(line);
+      return;
+    }
     const fromParams = opened.get(key);
     opened.delete(key);
-    if (!isObject(message.result)) return { toClient: [line], toServer: [] };
+    if (!isObject(message.result)) {
+      toClient(line);
+      return;
+    }
     const offered = offeredModels(message.result);
-    log(`agy-acp: the CLI offers models ${JSON.stringify(offered)}`);
+    if (offered.length > 0) {
+      log(`agy-acp: the CLI offers models ${JSON.stringify(offered)}`);
+    } else {
+      log("agy-acp: the CLI offers no model list");
+    }
     if (offered.length > 0 && !offered.includes(model)) {
-      return { toClient: [refuse(message, `the CLI does not offer model ${model}`)], toServer: [] };
+      toClient(refuse(message, `the CLI does not offer model ${model}`));
+      return;
     }
     const sessionId = typeof message.result.sessionId === "string" ? message.result.sessionId : fromParams;
     if (!sessionId) {
-      return { toClient: [refuse(message, "no session id to set the model on")], toServer: [] };
+      toClient(refuse(message, "no session id to set the model on"));
+      return;
     }
     const setId = `${SET_MODEL_ID_PREFIX}${next++}`;
     if (isObject(message.result.models)) message.result.models.currentModelId = model;
-    waiting = { answer: message, sessionId, setId, held: [] };
-    const request = { jsonrpc: "2.0", id: setId, method: "session/set_model", params: { sessionId, modelId: model } };
-    return { toClient: [], toServer: [JSON.stringify(request)] };
+    const timer = setTimer(() => {
+      if (waiting?.setId === setId) {
+        release(refuse(message, `the CLI did not answer set_model for ${model} in ${timeoutMs} ms`));
+      }
+    }, timeoutMs);
+    waiting = { answer: message, setId, timer };
+    toServer(JSON.stringify({
+      jsonrpc: "2.0", id: setId, method: "session/set_model", params: { sessionId, modelId: model },
+    }));
   }
 
-  return { fromClient, fromServer };
+  // The set_model answer is taken out before the held lines, so a held
+  // server request cannot block it.
+  function fromServerLine(line) {
+    if (waiting) {
+      const message = parse(line);
+      if (message && message.id === waiting.setId && message.method === undefined) {
+        const { answer } = waiting;
+        release(message.error
+          ? refuse(answer, `the CLI refused model ${model}: ${message.error.message ?? "no message"}`)
+          : JSON.stringify(answer));
+        return;
+      }
+    }
+    fromServer(line);
+  }
+
+  return { fromClient, fromServer: fromServerLine };
 }
