@@ -250,29 +250,37 @@ The runner itself:
 - The agy CLI (`agy-cli-acp`, DIL-1173), for a `gemini_local` agent with
   `agentCommand: agy-cli-acp`. The same wrapper, `runner/agy-acp.sh`, starts
   it with the kind `cli`, as `agy acp --gemini-dir $GEMINI_HOME
-  --disable-telemetry`. The build is upstream Paperclip's linux-x64 pin
-  (`antigravity-distributions.json`, 1.5.19), checked by sha256.
+  --disable-telemetry`. The build is the linux-x64 pin from upstream
+  Paperclip (`antigravity-cli-distributions.json`, 1.5.19). The image checks
+  the archive and the program by sha256.
   - Why: the ACP server (1.4.3 and 1.5.2) offers non-Gemini models only to
     the editors in `supports_third_party_models`
-    (`acp_server/model_selection.py`). For Paperclip it drops Claude, and a
-    Claude model id falls back to the default Gemini model with no error.
-    The CLI has no such list.
-  - Sign-in: the same broker, caller secret, slot, home and skills link as
-    `agy-acp`. The wrapper writes the broker's dummy refresh token to
-    `antigravity-cli/antigravity-oauth-token` in the CLI's format, with an
-    expired access token, and sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and
-    `AGY_CLI_DISABLE_AUTO_UPDATE=1`. The CLI gets no other credential.
+    (`acp_server/model_selection.py`). For Paperclip it drops Claude. A
+    Claude model id then falls back to the default Gemini model with no
+    error. The CLI has no such list.
+  - Probe only: the CLI starts only when the agent's env has
+    `AGY_CLI_PROBE=1`. Otherwise `agy-cli-acp` exits 69. Remove this switch
+    only after a live probe shows that the CLI honours the filter's
+    `disabledTools`.
+  - Sign-in: the same broker, caller secret, slot and home as `agy-acp`.
+    The wrapper writes the broker's dummy refresh token to
+    `antigravity-cli/antigravity-oauth-token`, in the CLI's format, with an
+    expired access token. It sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and
+    `AGY_CLI_DISABLE_AUTO_UPDATE=1`, and unsets `DBUS_SESSION_BUS_ADDRESS`.
+    The CLI gets no other credential.
   - Model: Paperclip passes a `gemini_local` agent's model only as
     `GEMINI_MODEL`, which the CLI does not read. The wrapper gives it to the
     filter as `AGY_SESSION_MODEL`. The filter
     (`runner/agy-acp/session-model.mjs`) sends `session/set_model` after
-    each session request, and logs the model ids that the CLI offers. When
-    the CLI does not offer the model or refuses it, the session request
-    fails, so the run does not use the default model with no notice.
-  - Not yet checked live: that the broker's HTTP/1.1 path serves the CLI;
-    the Google hosts outside the broker that the CLI calls; and whether the
-    CLI honours the filter's `disabledTools`. Use it for a probe agent
-    only until the live probe passes.
+    each session request, and logs the model ids that the CLI offers. The
+    session request fails when the CLI does not offer the model, refuses
+    it, or does not answer in 30 s. So a run never uses the default model
+    with no notice.
+  - Not yet checked live:
+    - that the broker's HTTP/1.1 path serves the CLI;
+    - the Google hosts outside the broker that the CLI calls;
+    - whether the CLI honours the filter's `disabledTools`;
+    - whether the CLI reads the skills link at `config/skills`.
 - pi runs through a slot cap (`/usr/local/bin/pi`, `runner/pi-slot.sh`): at
   most N pi processes at once on the runner, N from `max-concurrent` in the
   pi mount (`/etc/paperclip-runner/pi/`), 1 to 16, default 2. The pi agents

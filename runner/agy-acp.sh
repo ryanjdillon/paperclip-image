@@ -39,6 +39,14 @@ case $kind in
     exit 69
     ;;
 esac
+# Until a live probe shows that the CLI honours the filter's disabledTools
+# (DIL-1173), only an agent with AGY_CLI_PROBE=1 in its env starts the CLI.
+# Without that check a CLI agent could start work that outlives the run
+# (DIL-1201).
+if [ "$kind" = cli ] && [ "${AGY_CLI_PROBE:-}" != 1 ]; then
+  echo "agy-cli-acp: the agy CLI is for a probe agent only; set AGY_CLI_PROBE=1 in the agent's env (DIL-1173)" >&2
+  exit 69
+fi
 broker=${AGY_BROKER_URL:-http://agy-broker.paperclip-agents.svc.cluster.local:8787}
 ca=${AGY_BROKER_CA:-/etc/paperclip-runner/agy/ca.crt}
 caller_secret_file=${AGY_BROKER_CALLER_SECRET:-/run/secrets/agy-broker-caller/secret}
@@ -216,18 +224,22 @@ if [ "$kind" = cli ]; then
   # antigravityCliStoredTokenFromCanonical): the broker's dummy refresh
   # token, and an access token that expired long ago, so that the CLI
   # refreshes it through the broker at start.
+  # The refresh token must be 1 to 16384 printable characters, as upstream
+  # requires (safeTokenText).
   if ! /usr/local/bin/node -e '
     let s = "";
     process.stdin.on("data", (d) => { s += d; }).on("end", () => {
-      const c = JSON.parse(s);
-      if (typeof c.refresh_token !== "string") process.exit(1);
+      let c;
+      try { c = JSON.parse(s); } catch { process.exit(1); }
+      const r = c?.refresh_token;
+      if (typeof r !== "string" || !/^[^\x00-\x20\x7f]{1,16384}$/.test(r)) process.exit(1);
       process.stdout.write(JSON.stringify({
         token: { access_token: "expired", token_type: "Bearer",
           refresh_token: c.refresh_token, expiry: "2000-01-01T00:00:00Z" },
         auth_method: "consumer",
       }) + "\n");
     });' <"$token_tmp" >"$cli_tmp"; then
-    echo "agy-acp: the broker's credentials have no refresh token" >&2
+    echo "agy-acp: the broker's credentials have no valid refresh token" >&2
     exit 69
   fi
   mv -f "$cli_tmp" "$token_tmp"
