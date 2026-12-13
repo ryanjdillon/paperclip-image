@@ -1,5 +1,8 @@
-// Starts Antigravity's ACP server and removes the HTTP and SSE MCP servers
-// from the session requests that the client sends to it (DIL-1006).
+// Starts Antigravity's ACP server and changes the session requests that the
+// client sends to it:
+// - it removes the HTTP and SSE MCP servers (DIL-1006);
+// - it disables built-in tools that can start work which outlives the run
+//   (DIL-1201, see disabledTools).
 //
 // Paperclip 2026.1117.0 sends its MCP servers as HTTP servers (the acpx
 // engine maps each one to type "http",
@@ -25,8 +28,8 @@
 // sends none.
 // The filter writes only the names of the servers that it removes to
 // stderr, never their URLs or headers (the headers hold the run's token). It
-// sends all other lines unchanged. stdout and stderr of the server go
-// directly to the caller.
+// sends all lines that are not session requests unchanged. stdout and stderr
+// of the server go directly to the caller.
 //
 // Usage: node mcp-filter.mjs <server> [argument ...]
 import { spawn } from "node:child_process";
@@ -41,31 +44,87 @@ export const SESSION_METHODS = new Set([
 // The remote transports of the ACP schema. A stdio server has no type.
 export const REMOTE_TYPES = new Set(["http", "sse"]);
 
-// Returns the line to send to the server and the names of the servers that
-// were removed. A line that is not a session request with remote MCP
-// servers stays the same.
-export function filterLine(line) {
+// Built-in tools that can start work which outlives the run. Paperclip does
+// not see that work, and the end of the lease may not stop it.
+// The names are values of the SDK's BuiltinTools. The server ignores a name
+// that it does not know, with a log line.
+//
+// A timer and a workflow have no use in a run of one task. agy 1.4.3
+// auto-allows `schedule` as a read-only tool, so no ACP permission mode
+// stops it.
+export const DEFERRED_WORK_TOOLS = ["schedule", "run_workflow"];
+// A sub-agent keeps the context of the main agent small, so an agent can
+// get it. Without `invoke_subagent` the server also turns sub-agents off in
+// the harness (acp_server/server.py, subagents_enabled).
+export const SUBAGENT_TOOLS = ["invoke_subagent"];
+export const DISABLED_TOOLS = [...DEFERRED_WORK_TOOLS, ...SUBAGENT_TOOLS];
+
+// The tools to disable for this agent. Sub-agents are off unless the
+// agent's environment has AGY_ACP_ALLOW_SUBAGENTS=1. Paperclip sets the
+// environment from the agent's config before this process starts. A run
+// cannot change the switch of its own session. It is not a hard limit: a
+// run can write a startup file in the shared home, and later runs read it
+// until the pod restarts (README, on the startup files of the home).
+export function disabledTools(env = process.env) {
+  return env.AGY_ACP_ALLOW_SUBAGENTS === "1" ? DEFERRED_WORK_TOOLS : DISABLED_TOOLS;
+}
+
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+// The server takes a list or a comma-separated string (request_meta.py,
+// as_str_tuple).
+function toolNames(value) {
+  if (Array.isArray(value)) return value.filter((name) => typeof name === "string");
+  if (typeof value === "string") return value.split(",").map((name) => name.trim()).filter(Boolean);
+  return [];
+}
+
+// Adds `disabled` to `_meta.antigravity.disabledTools` of a session
+// request. The server reads the tool filter there (acp_server/
+// tool_filter.py). It reads the legacy `_meta.agy` only for a key that
+// `_meta.antigravity` does not set. So the client's legacy list is kept
+// here. The server stores the filter with the session, and a later request
+// replaces all of it. So each session request gets the list again. A
+// client that sends `enabledTools` must send it on each request too;
+// Paperclip sends no tool filter.
+function disableTools(params, disabled) {
+  const meta = isObject(params._meta) ? params._meta : {};
+  const antigravity = isObject(meta.antigravity) ? meta.antigravity : {};
+  const legacy = isObject(meta.agy) ? meta.agy : {};
+  const fromClient = toolNames(antigravity.disabledTools ?? legacy.disabledTools);
+  params._meta = {
+    ...meta,
+    antigravity: { ...antigravity, disabledTools: [...new Set([...fromClient, ...disabled])] },
+  };
+}
+
+// Returns the line to send to the server and the names of the MCP servers
+// that were removed. A line that is not a session request stays the same.
+export function filterLine(line, disabled = DISABLED_TOOLS) {
   const same = { line, removed: [] };
-  // A fast path for the many lines that are not session requests. A key
-  // written with JSON escapes ("mcpServers") gets past it. acpx writes
-  // with JSON.stringify, which never escapes ASCII letters, so this is
+  // A fast path for the many lines that are not session requests. A method
+  // written with JSON escapes gets past it. acpx writes with
+  // JSON.stringify, which never escapes ASCII letters or "/", so this is
   // acceptable.
-  if (!line.includes("mcpServers")) return same;
+  if (!line.includes('"session/')) return same;
   let message;
   try {
     message = JSON.parse(line);
   } catch {
     return same;
   }
-  const servers = message?.params?.mcpServers;
-  if (!SESSION_METHODS.has(message?.method) || !Array.isArray(servers)) return same;
-  const isRemote = (server) => REMOTE_TYPES.has(server?.type);
-  const removed = servers.filter(isRemote).map((server) => String(server?.name ?? "?"));
-  if (removed.length === 0) return same;
-  message.params.mcpServers = servers.filter((server) => !isRemote(server));
-  // Only a changed request is written again. JSON.stringify keeps the key
-  // order and drops the whitespace, which JSON-RPC permits. A number beyond
-  // 2^53 would lose precision; ACP ids from acpx are small integers.
+  if (!SESSION_METHODS.has(message?.method) || !isObject(message.params)) return same;
+  const { params } = message;
+  let removed = [];
+  if (Array.isArray(params.mcpServers)) {
+    const isRemote = (server) => REMOTE_TYPES.has(server?.type);
+    removed = params.mcpServers.filter(isRemote).map((server) => String(server?.name ?? "?"));
+    params.mcpServers = params.mcpServers.filter((server) => !isRemote(server));
+  }
+  disableTools(params, disabled);
+  // JSON.stringify keeps the key order and drops the whitespace, which
+  // JSON-RPC permits. A number beyond 2^53 would lose precision; ACP ids
+  // from acpx are small integers.
   return { line: JSON.stringify(message), removed };
 }
 
@@ -82,6 +141,8 @@ export function main([server, ...args]) {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, () => child.kill(signal));
   }
+  const disabled = disabledTools();
+  process.stderr.write(`agy-acp: disabled built-in tools: ${JSON.stringify(disabled)}\n`);
   child = spawn(server, args, { stdio: ["pipe", "inherit", "inherit"] });
   child.on("error", (err) => {
     process.stderr.write(`agy-acp: cannot start ${server}: ${err.message}\n`);
@@ -92,7 +153,7 @@ export function main([server, ...args]) {
   child.stdin.on("error", () => {});
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   input.on("line", (raw) => {
-    const { line, removed } = filterLine(raw);
+    const { line, removed } = filterLine(raw, disabled);
     if (removed.length > 0) {
       process.stderr.write(
         `agy-acp: removed HTTP and SSE MCP servers that the runner cannot reach: ${JSON.stringify(removed)}\n`,

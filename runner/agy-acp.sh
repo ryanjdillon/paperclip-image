@@ -252,7 +252,9 @@ export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
 # mcp-filter.mjs starts the server and removes the HTTP and SSE MCP servers
 # from the session requests. Paperclip sends its own servers on each run on
 # an issue; the runner cannot reach them, and agy stops without them
-# (DIL-1006).
+# (DIL-1006). It also disables the built-in tools that can start work which
+# outlives the run: the timer and the workflows, and the sub-agents unless
+# AGY_ACP_ALLOW_SUBAGENTS is 1 (DIL-1201).
 #
 # This shell keeps the slot's lock until the server ends, so it does not
 # exec. The server gets the lock's descriptor closed, so a process that a
