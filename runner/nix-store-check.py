@@ -28,13 +28,25 @@ else on the volume but the store and its database go too. If anything about
 the check fails, the store is wiped; the exit status is non-zero, and the
 runner does not start, only if the wipe itself fails. Logs counts only, never
 paths or contents.
+
+The check has a time limit (NIX_STORE_CHECK_TIMEOUT, seconds, default 300),
+well under the pod's startup probe (600 s). A check that runs out is a check
+that did not complete, so the store is wiped, as for any other failure: the
+next start finds an empty store and is fast, so a large store cannot make the
+pod restart in a loop. Nothing is deleted on the start path: whatever goes
+(a wiped store, a stale trash, volume extras, unregistered store entries) is
+renamed into this start's trash directory, which a detached process deletes
+after sshd starts. Verifying only part of the store would not hold: a run can
+use any valid path in the store by name, so every path is checked or gone.
 """
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -48,7 +60,20 @@ DB = "/nix/var/nix/db"
 SCHEMA = "/usr/local/share/nix-store-check/schema.json"
 STORE_NAME = re.compile(r"^[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+$")
 NIX32 = "0123456789abcdfghijklmnpqrsvwxyz"
-GC_MB = int(os.environ.get("NIX_STORE_GC_MB", "40000"))
+
+
+def env_int(name, default):
+    """A positive integer from the environment, else the default: a bad value
+    must not crash the check (the runner would then not start)."""
+    try:
+        value = int(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+GC_MB = env_int("NIX_STORE_GC_MB", 40000)
+TIMEOUT_S = env_int("NIX_STORE_CHECK_TIMEOUT", 300)
 
 # Nix sees the image's config and nothing a run could have planted.
 NIX_ENV = {
@@ -62,6 +87,25 @@ NIX_ENV = {
 
 class Wipe(Exception):
     """The store cannot be trusted or checked: empty it."""
+
+
+class Timeout(Wipe):
+    """The check ran out of time: it did not complete."""
+
+
+@contextlib.contextmanager
+def deadline(seconds):
+    """Raise Timeout in the main thread after `seconds`. A Nix child that is
+    running then is killed (subprocess.run kills it on any exception)."""
+    def expire(signum, frame):
+        raise Timeout(f"check over its {seconds}s limit")
+    old = signal.signal(signal.SIGALRM, expire)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def log(msg):
@@ -96,20 +140,34 @@ def real_dir(path):
         return False
 
 
-def wipe(reason):
+class Trash:
+    """This start's trash directory on the volume, made on first use. Moving
+    an entry into it is a rename (instant, whatever its size); purge()
+    deletes it in a detached process after the check."""
+
+    def __init__(self):
+        self.path = None
+        self.count = 0
+
+    def add(self, src):
+        if self.path is None:
+            os.chmod(NIX, 0o755)
+            self.path = tempfile.mkdtemp(dir=NIX, prefix=".trash-")
+        if real_dir(src):
+            os.chmod(src, 0o700)  # moving a directory updates its "..".
+        self.count += 1
+        os.rename(src, os.path.join(self.path, str(self.count)))
+
+
+def wipe(reason, trash):
     """Move everything on the volume aside (instant); purge_trash() deletes it
     in the background. A failed move raises: the store must not stay in use."""
     os.chmod(NIX, 0o755)
-    trash = tempfile.mkdtemp(dir=NIX, prefix=".trash-")
     for name in os.listdir(NIX):
         src = os.path.join(NIX, name)
-        if src == trash:
-            continue
-        if real_dir(src):
-            os.chmod(src, 0o700)  # moving a directory updates its "..".
-        os.rename(src, os.path.join(trash, name))
+        if src != trash.path:
+            trash.add(src)
     log(f"{reason}; store wiped")
-    return trash
 
 
 def du_mb(path):
@@ -174,15 +232,16 @@ def listing():
     return infos
 
 
-def clean_volume():
+def clean_volume(trash):
     """Keep only /nix/store and /nix/var/nix/db, each a real directory at
-    every level; everything else (roots, profiles, logs, planted files) goes.
+    every level; everything else (roots, profiles, logs, planted files) goes
+    to the trash.
     """
     # Includes the trash of an earlier start that died before purging it.
     for name in os.listdir(NIX):
         if name in ("store", "var"):
             continue
-        remove(os.path.join(NIX, name))
+        trash.add(os.path.join(NIX, name))
     for path in (STORE, "/nix/var", "/nix/var/nix", DB):
         if os.path.lexists(path) and not real_dir(path):
             raise Wipe(f"{path} is not a directory")
@@ -191,7 +250,7 @@ def clean_volume():
             os.chmod(parent, 0o755)
             for name in os.listdir(parent):
                 if name != keep:
-                    remove(os.path.join(parent, name))
+                    trash.add(os.path.join(parent, name))
     if real_dir(DB):
         os.chmod(DB, 0o755)
         for name in os.listdir(DB):
@@ -201,9 +260,9 @@ def clean_volume():
                 raise Wipe("the store database holds a non-file or a hard link")
 
 
-def check():
+def check(trash):
     started = time.time()
-    clean_volume()
+    clean_volume(trash)
     if not real_dir(DB):
         if os.path.lexists(STORE):
             raise Wipe("store without a database")
@@ -258,7 +317,7 @@ def check():
     if real_dir(STORE):
         for name in os.listdir(STORE):
             if name not in keep_names or not STORE_NAME.match(name):
-                remove(os.path.join(STORE, name))
+                trash.add(os.path.join(STORE, name))
                 # .links is Nix's own hard-link directory: it recreates it
                 # whenever it opens the store, so it is not counted.
                 extra += name != ".links"
@@ -267,8 +326,9 @@ def check():
 
 
 def purge_trash(trash):
-    """Delete what this start's wipe() moved aside, in a detached process so
-    sshd starts at once. (An earlier start's leftover goes in clean_volume.)"""
+    """Delete what this start moved aside, in a detached process so sshd
+    starts at once. (An earlier start's leftover is moved into this start's
+    trash by clean_volume.)"""
     subprocess.Popen(
         [sys.executable, "-I", os.path.abspath(__file__), "--purge", trash],
         stdin=subprocess.DEVNULL, start_new_session=True)
@@ -295,6 +355,15 @@ def build(db_root):
     infos = json.loads(nix("nix", "path-info", "--store", store, "--json-format", "1",
                            "--json", "--all").stdout)
     flat_p, tree_p, text_p = (r.stdout.strip() for r in (flat, tree, text))
+    # The time limit kills a running Nix child and raises Timeout promptly.
+    t0 = time.time()
+    try:
+        with deadline(1):
+            nix("sleep", "30")
+        raise SystemExit("self-test: the time limit did not fire")
+    except Timeout:
+        pass
+    assert time.time() - t0 < 5, "time limit fired late"
     assert infos[flat_p]["ca"].startswith("fixed:sha256:"), "flat ca format"
     assert infos[tree_p]["ca"].startswith("fixed:r:sha256:"), "recursive ca format"
     assert ca_ok(flat_p, infos[flat_p], db_root), "flat path not accepted"
@@ -318,15 +387,16 @@ def main():
                 log(f"could not delete a wiped store ({exc.strerror})")
         return 0
     try:
-        trash = None
+        trash = Trash()
         try:
-            check()
+            with deadline(TIMEOUT_S):
+                check(trash)
         except Wipe as reason:
-            trash = wipe(str(reason))
+            wipe(str(reason), trash)
         except Exception as exc:  # noqa: BLE001 - any failure means wipe
-            trash = wipe(f"check failed ({type(exc).__name__})")
-        if trash:
-            purge_trash(trash)
+            wipe(f"check failed ({type(exc).__name__})", trash)
+        if trash.path:
+            purge_trash(trash.path)
     except Exception as exc:  # noqa: BLE001 - only a failed wipe stops the runner
         log(f"wipe failed ({type(exc).__name__}); not starting")
         return 1
