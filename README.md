@@ -712,7 +712,15 @@ rebuilt when needed. Everything on the volume but the store and its database
 (GC roots, profiles, build logs) is removed, as are store entries the
 database does not know. Any problem with the check (an unreadable database,
 a symlink in place of a store directory, an error) wipes the store; only a
-failed wipe stops the runner. Between
+failed wipe stops the runner. The check has a time limit,
+`NIX_STORE_CHECK_TIMEOUT` (default 300 s, well under the Deployment's 600 s
+startup probe); a check that runs out has not completed, so the store is
+wiped and the next start is fast instead of restarting in a loop. (About
+3 minutes was measured for 17 GB, so a store much above that is wiped at each
+start; set `NIX_STORE_GC_MB` so the store fits the limit.) Nothing large is
+deleted before sshd: a wiped store, stale trash and volume extras are renamed
+aside and deleted in the background. The whole store is checked, not a part:
+a run can use any path in the store by name. Between
 two starts runs share the store, so they are one trust domain until fresh
 pods per run. Nix's own binary is in the image and cannot be changed.
 

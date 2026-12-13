@@ -108,7 +108,9 @@ fi
 
 # The Nix store: usable only when /nix is a volume this user owns (the
 # Deployment's initContainer chowns it). Checked before sshd starts, so no run
-# sees an unchecked store; if the check fails, the runner does not start.
+# sees an unchecked store. The check has a time limit (NIX_STORE_CHECK_TIMEOUT,
+# default 300 s) and wipes the store when it runs out; only a failed wipe
+# stops the runner.
 if [ -d /nix ] && [ -w /nix ]; then
   if ! /usr/local/bin/nix-store-check; then
     echo "entrypoint: the Nix store check failed; not starting sshd" >&2
