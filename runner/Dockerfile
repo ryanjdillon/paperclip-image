@@ -217,7 +217,9 @@ RUN dir="/opt/antigravity-cli/${AGY_CLI_BUILD}" \
 # prints where the link points. slot.test.sh tests the wrapper's slot
 # (DIL-1187): a second start waits until the first one ends. cli.test.sh
 # tests the cli kind (DIL-1173): the probe switch, the arguments, the
-# environment, the model and the token file that agy-cli-acp gives the CLI.
+# environment, the model, the token file and the tool gate's hooks.json
+# (DIL-1215) that agy-cli-acp gives the CLI. tool-gate.test.mjs tests the
+# gate itself.
 # It also checks that the server kind of agy-acp keeps its arguments, files
 # and environment. session-model.test.mjs
 # tests how the filter sets the model on each CLI session.
@@ -229,13 +231,15 @@ RUN cd /usr/local/lib/agy-acp \
  && mkdir slots \
  && i=1 && while [ "$i" -le 16 ]; do : >"slots/$i"; i=$((i + 1)); done \
  && chmod 444 slots/* \
- && node --test mcp-filter.test.mjs session-model.test.mjs \
+ && node --test mcp-filter.test.mjs session-model.test.mjs tool-gate.test.mjs \
+ && printf '{"toolCall":{"name":"schedule"}}' | node /usr/local/lib/agy-acp/tool-gate.mjs | grep -q '"deny"' \
+ && printf '{"toolCall":{"name":"run_command"}}' | node /usr/local/lib/agy-acp/tool-gate.mjs | grep -q '"allow"' \
  && printf '#!/bin/sh\nl="$GEMINI_HOME/config/skills"\nif [ -L "$l" ]; then readlink "$l"; elif [ -d "$l" ]; then echo dir; else echo none; fi\n' >/tmp/agy-stub \
  && chmod 755 /tmp/agy-stub \
  && sh skills.test.sh /usr/local/bin/agy-acp /tmp/agy-stub \
  && sh slot.test.sh /usr/local/bin/agy-acp \
  && sh cli.test.sh /usr/local/bin/agy-cli-acp /usr/local/bin/agy-acp \
- && rm -f mcp-filter.test.mjs session-model.test.mjs skills.test.sh slot.test.sh cli.test.sh /tmp/agy-stub \
+ && rm -f mcp-filter.test.mjs session-model.test.mjs tool-gate.test.mjs skills.test.sh slot.test.sh cli.test.sh /tmp/agy-stub \
  && chmod -R go-w,a+rX /usr/local/lib/agy-acp \
  && test "$(stat -c '%a %U %G' slots slots/1 slots/16)" = "$(printf '755 root root\n444 root root\n444 root root')" \
  && test ! -e slots/17

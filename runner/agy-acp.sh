@@ -202,10 +202,12 @@ bundle="$GEMINI_HOME/ca-bundle.crt"
 bundle_tmp="$bundle.$$"
 skills="$GEMINI_HOME/config/skills"
 skills_tmp="$skills.$$"
+hooks="$GEMINI_HOME/config/hooks.json"
+hooks_tmp="$hooks.$$"
 # A signal must run the EXIT trap, which removes the temporary files. sh
 # runs the EXIT trap on `exit`, but not when a signal kills it.
 trap 'exit 130' INT TERM HUP
-trap 'rm -f "$token_tmp" "$cli_tmp" "$settings_tmp" "$bundle_tmp" "$skills_tmp"' EXIT
+trap 'rm -f "$token_tmp" "$cli_tmp" "$settings_tmp" "$bundle_tmp" "$skills_tmp" "$hooks_tmp"' EXIT
 
 # Rewritten before every start, so that the server starts from known files:
 # a missing or changed token file or setting makes the server wait for a
@@ -277,6 +279,21 @@ if case ${HOME:-} in /*) true ;; *) false ;; esac \
   mv -Tf "$skills_tmp" "$skills"
 else
   rm -f "$skills"
+fi
+# The tool gate of the CLI (DIL-1215). The CLI ignores the filter's
+# disabledTools, so a PreToolUse hook in config/hooks.json runs
+# tool-gate.mjs before each tool call, and it denies the tools that can
+# start work which outlives the run. With AGY_ACP_ALLOW_SUBAGENTS=1 it
+# keeps the sub-agent tools, as the filter does for the server. Written
+# before every start, so a file that a run changed does not stay. The
+# agent is the same user and can change the file during a run, so this is
+# not a hard limit (README, the agy CLI).
+if [ "$kind" = cli ]; then
+  gate_args=
+  [ "${AGY_ACP_ALLOW_SUBAGENTS:-}" = 1 ] && gate_args=' --allow-subagents'
+  printf '{"paperclip-tool-gate":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"/usr/local/bin/node /usr/local/lib/agy-acp/tool-gate.mjs%s","timeout":10}]}]}}\n' \
+    "$gate_args" >"$hooks_tmp"
+  mv -f "$hooks_tmp" "$hooks"
 fi
 trap - EXIT
 
