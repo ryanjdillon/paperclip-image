@@ -285,15 +285,23 @@ fi
 # tool-gate.mjs before each tool call, and it denies the tools that can
 # start work which outlives the run. With AGY_ACP_ALLOW_SUBAGENTS=1 it
 # keeps the sub-agent tools, as the filter does for the server. Written
-# before every start, so a file that a run changed does not stay. The
+# before every start, so a file that a run changed does not stay. A
+# directory planted at that path goes, as at config/skills; mv -T then
+# fails, and the start stops, rather than put the file inside it. The
 # agent is the same user and can change the file during a run, so this is
-# not a hard limit (README, the agy CLI).
+# not a hard limit (README, the agy CLI). "timeout" is in seconds (the
+# hooks doc in the agy CLI 1.5.19 binary; the default is 30).
 if [ "$kind" = cli ]; then
   gate_args=
   [ "${AGY_ACP_ALLOW_SUBAGENTS:-}" = 1 ] && gate_args=' --allow-subagents'
+  if [ -d "$hooks" ] && [ ! -L "$hooks" ]; then
+    echo "agy-acp: $hooks is a directory, not a file; replacing it" >&2
+    rm -rf -- "$hooks"
+  fi
+  rm -f "$hooks_tmp"
   printf '{"paperclip-tool-gate":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"/usr/local/bin/node /usr/local/lib/agy-acp/tool-gate.mjs%s","timeout":10}]}]}}\n' \
     "$gate_args" >"$hooks_tmp"
-  mv -f "$hooks_tmp" "$hooks"
+  mv -Tf "$hooks_tmp" "$hooks"
 fi
 trap - EXIT
 
@@ -343,7 +351,8 @@ export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
 # it (antigravity-auth.ts): acp, --gemini-dir and --disable-telemetry. The
 # last one keeps it off play.googleapis.com, which the runner cannot reach.
 # The filter's disabledTools is the server's request field
-# (_meta.antigravity); whether the CLI honours it is not yet known (DIL-1173).
+# (_meta.antigravity). The CLI ignores it (probe PCL-434); the tool gate in
+# config/hooks.json above blocks those tools for the CLI (DIL-1215).
 # mcp-filter.mjs starts the server and removes the HTTP and SSE MCP servers
 # from the session requests. Paperclip sends its own servers on each run on
 # an issue; the runner cannot reach them, and agy stops without them

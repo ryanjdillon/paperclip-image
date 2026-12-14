@@ -92,6 +92,15 @@ check "hooks: default" "$(hooks "$gate")" "$(cat "$gh/config/hooks.json")"
 AGY_CLI_PROBE=1 AGY_ACP_ALLOW_SUBAGENTS=1 run agy-cli-acp >/dev/null
 check "hooks: sub-agents allowed" "$(hooks "$gate --allow-subagents")" "$(cat "$gh/config/hooks.json")"
 check "hooks: no temporary files" "" "$(ls -A "$gh/config" | grep -F 'hooks.json.' || true)"
+# A directory or a link planted at hooks.json is replaced by the file.
+rm -f "$gh/config/hooks.json"
+mkdir -p "$gh/config/hooks.json/inner"
+AGY_CLI_PROBE=1 run agy-cli-acp >/dev/null 2>&1
+check "hooks: planted directory" "$(hooks "$gate")" "$( [ -f "$gh/config/hooks.json" ] && cat "$gh/config/hooks.json")"
+rm -f "$gh/config/hooks.json"
+ln -s /dev/null "$gh/config/hooks.json"
+AGY_CLI_PROBE=1 run agy-cli-acp >/dev/null
+check "hooks: planted link" "file" "$( [ -f "$gh/config/hooks.json" ] && [ ! -L "$gh/config/hooks.json" ] && echo file)"
 
 # Credentials with no valid refresh token stop the run before the CLI
 # starts: missing, empty, with a space, and not JSON.
@@ -115,6 +124,8 @@ check "server: no session model" "" "$(line "$out" 3)"
 check "server: home, proxy and CA" "$gh $proxy $proxy $gh/ca-bundle.crt" "$(line "$out" 4)"
 check "server: token file" "$creds" "$(cat "$gh/antigravity-acp/acp_token.json")"
 check "server: settings" '{"auth":{"type":"oauth-personal"}}' "$(cat "$gh/antigravity-acp/settings.json")"
+# The server kind writes no hooks file. One that a CLI run of the same agent
+# left behind only denies tools, so the server kind leaves it alone.
 rm -f "$gh/config/hooks.json"
 run agy-acp >/dev/null
 check "server: no hooks file" absent "$( [ -e "$gh/config/hooks.json" ] && echo present || echo absent)"
