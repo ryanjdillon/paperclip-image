@@ -33,6 +33,13 @@ test("fails closed on input that is not a tool call", () => {
   }
 });
 
+test("the script answers deny when it cannot read its input", () => {
+  const script = fileURLToPath(new URL("./tool-gate.mjs", import.meta.url));
+  const r = spawnSync(process.execPath, [script], { input: "", encoding: "utf8" });
+  assert.equal(r.status, 0);
+  assert.equal(JSON.parse(r.stdout).decision, "deny");
+});
+
 test("the script answers on stdout", () => {
   const script = fileURLToPath(new URL("./tool-gate.mjs", import.meta.url));
   const run = (args, input) => JSON.parse(spawnSync(process.execPath, [script, ...args], { input, encoding: "utf8" }).stdout);

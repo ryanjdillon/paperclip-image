@@ -269,12 +269,23 @@ The runner itself:
     `schedule`, `run_workflow`, `swarm`, `manage_swarm` and `swarm_wait`.
     It also denies `invoke_subagent`, `define_subagent`, `manage_subagents`
     and `send_message`, unless the agent has `AGY_ACP_ALLOW_SUBAGENTS=1`.
-    It allows every other tool, and it denies input that is not a tool
-    call. A probe with a hook placed by hand (PCL-442) showed that the hook
-    runs for every tool, and that `deny` stops `schedule`,
-    `invoke_subagent`, `run_workflow` and `swarm`.
+    It allows every other tool. It denies input that is not a tool call,
+    and it denies when it fails itself.
+    - Checked live with hooks placed by hand. The hook runs for every
+      tool (PCL-442). `deny` stops `schedule`, `invoke_subagent`,
+      `run_workflow` and `swarm` (PCL-442).
+    - Also checked live: a hook that exits non-zero, prints text that is not
+      JSON, or passes its timeout blocks the call (PCL-443). So the CLI
+      fails closed, and `timeout` is in seconds.
+    - The other names come from the binary and the tool list (PCL-434). No
+      probe saw them as hook input yet. This is a deny list, so a tool that
+      a new CLI version adds is allowed. Check the names with each CLI
+      version.
+    - `allow` lets the call run with no permission request. This is the
+      same as `approve-all`, which the Gemini agents use now.
     - Not a hard limit: the agent runs as the same user and can change
-      `hooks.json` during a run. The next start rewrites it.
+      `hooks.json` during a run. The next start rewrites it. Whether the CLI
+      reads the file once or before each call is not known.
     - A `.agents/hooks.json` in the workspace merges with it. Whether an
       `allow` there beats this `deny` is not known.
   - Sign-in: the same broker, caller secret, slot and home as `agy-acp`.

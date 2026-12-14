@@ -17,11 +17,15 @@ import { fileURLToPath } from "node:url";
 import { DEFERRED_WORK_TOOLS, SUBAGENT_TOOLS } from "./mcp-filter.mjs";
 
 // The CLI's own tools that can start work which outlives the run, beside
-// those of the server (mcp-filter.mjs). `swarm` was in the probe's tool list
-// (PCL-434). manage_swarm and swarm_wait are names in the binary.
+// those of the server (mcp-filter.mjs). The probe PCL-442 saw schedule,
+// run_workflow, swarm and invoke_subagent as hook input and denied them.
+// manage_swarm and swarm_wait are only names in the binary.
 export const CLI_DEFERRED_WORK_TOOLS = ["swarm", "manage_swarm", "swarm_wait"];
-// The CLI's sub-agent tools, beside invoke_subagent (PCL-434).
+// The CLI's other sub-agent tools. They were in the tool list of the probe
+// PCL-434, but no probe saw them as hook input yet.
 export const CLI_SUBAGENT_TOOLS = ["define_subagent", "manage_subagents", "send_message"];
+// This is a deny list: a tool that a new CLI version adds is allowed. Check
+// the names again with each CLI version.
 
 export const REASON = "disabled by Paperclip (DIL-1215)";
 
@@ -46,11 +50,19 @@ export function decide(input, denied) {
   return denied.includes(name) ? { decision: "deny", reason: REASON } : { decision: "allow" };
 }
 
+// Any error also gives "deny": the gate answers on every path, and does
+// not leave the decision to the CLI.
 async function main(args) {
-  let input = "";
-  for await (const chunk of process.stdin) input += chunk;
-  const denied = deniedTools({ allowSubagents: args.includes("--allow-subagents") });
-  process.stdout.write(`${JSON.stringify(decide(input, denied))}\n`);
+  let answer;
+  try {
+    let input = "";
+    for await (const chunk of process.stdin) input += chunk;
+    const denied = deniedTools({ allowSubagents: args.includes("--allow-subagents") });
+    answer = decide(input, denied);
+  } catch (error) {
+    answer = { decision: "deny", reason: `${REASON}: ${error?.message ?? "the gate failed"}` };
+  }
+  process.stdout.write(`${JSON.stringify(answer)}\n`);
 }
 
 function isEntryPoint() {
