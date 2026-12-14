@@ -260,8 +260,23 @@ The runner itself:
     error. The CLI has no such list.
   - Probe only: the CLI starts only when the agent's env has
     `AGY_CLI_PROBE=1`. Otherwise `agy-cli-acp` exits 69. Remove this switch
-    only after a live probe shows that the CLI honours the filter's
-    `disabledTools`.
+    only after a live probe of the tool gate below, and after the runner
+    guard (DIL-1204).
+  - Tool gate (DIL-1215): the CLI ignores the filter's `disabledTools`
+    (probe PCL-434). So before every start the wrapper writes
+    `$GEMINI_HOME/config/hooks.json`. It runs `runner/agy-acp/tool-gate.mjs`
+    as a `PreToolUse` hook before each tool call. The gate denies
+    `schedule`, `run_workflow`, `swarm`, `manage_swarm` and `swarm_wait`.
+    It also denies `invoke_subagent`, `define_subagent`, `manage_subagents`
+    and `send_message`, unless the agent has `AGY_ACP_ALLOW_SUBAGENTS=1`.
+    It allows every other tool, and it denies input that is not a tool
+    call. A probe with a hook placed by hand (PCL-442) showed that the hook
+    runs for every tool, and that `deny` stops `schedule`,
+    `invoke_subagent`, `run_workflow` and `swarm`.
+    - Not a hard limit: the agent runs as the same user and can change
+      `hooks.json` during a run. The next start rewrites it.
+    - A `.agents/hooks.json` in the workspace merges with it. Whether an
+      `allow` there beats this `deny` is not known.
   - Sign-in: the same broker, caller secret, slot and home as `agy-acp`.
     The wrapper writes the broker's dummy refresh token to
     `antigravity-cli/antigravity-oauth-token`, in the CLI's format, with an
@@ -276,11 +291,12 @@ The runner itself:
     session request fails when the CLI does not offer the model, refuses
     it, or does not answer in 30 s. So a run never uses the default model
     with no notice.
-  - Not yet checked live:
-    - that the broker's HTTP/1.1 path serves the CLI;
-    - the Google hosts outside the broker that the CLI calls;
-    - whether the CLI honours the filter's `disabledTools`;
-    - whether the CLI reads the skills link at `config/skills`.
+  - Checked live (PCL-434, DIL-1173):
+    - the broker's HTTP/1.1 path serves the CLI;
+    - the CLI's Google calls outside the broker (`aicode.googleapis.com`
+      and `www.googleapis.com`) are refused, and runs still work.
+  - Not yet checked live: whether the CLI reads the skills link at
+    `config/skills`.
 - pi runs through a slot cap (`/usr/local/bin/pi`, `runner/pi-slot.sh`): at
   most N pi processes at once on the runner, N from `max-concurrent` in the
   pi mount (`/etc/paperclip-runner/pi/`), 1 to 16, default 2. The pi agents

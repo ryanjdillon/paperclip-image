@@ -81,6 +81,18 @@ check "no temporary files" "antigravity-oauth-token" "$(ls -A "$gh/antigravity-c
 out=$(AGY_CLI_PROBE=1 GEMINI_MODEL=claude-opus-5-5-medium run agy-cli-acp)
 check "model: session model" claude-opus-5-5-medium "$(line "$out" 3)"
 
+# The tool gate (DIL-1215): config/hooks.json runs tool-gate.mjs before
+# each tool call, with --allow-subagents only when the agent allows them.
+# A file that a run changed is replaced at the next start.
+gate='/usr/local/bin/node /usr/local/lib/agy-acp/tool-gate.mjs'
+hooks() { printf '{"paperclip-tool-gate":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"%s","timeout":10}]}]}}' "$1"; }
+printf '{"planted":{}}\n' >"$gh/config/hooks.json"
+AGY_CLI_PROBE=1 run agy-cli-acp >/dev/null
+check "hooks: default" "$(hooks "$gate")" "$(cat "$gh/config/hooks.json")"
+AGY_CLI_PROBE=1 AGY_ACP_ALLOW_SUBAGENTS=1 run agy-cli-acp >/dev/null
+check "hooks: sub-agents allowed" "$(hooks "$gate --allow-subagents")" "$(cat "$gh/config/hooks.json")"
+check "hooks: no temporary files" "" "$(ls -A "$gh/config" | grep -F 'hooks.json.' || true)"
+
 # Credentials with no valid refresh token stop the run before the CLI
 # starts: missing, empty, with a space, and not JSON.
 for bad in '{"client_id":"c"}' '{"refresh_token":""}' '{"refresh_token":"a b"}' 'not json'; do
@@ -103,6 +115,9 @@ check "server: no session model" "" "$(line "$out" 3)"
 check "server: home, proxy and CA" "$gh $proxy $proxy $gh/ca-bundle.crt" "$(line "$out" 4)"
 check "server: token file" "$creds" "$(cat "$gh/antigravity-acp/acp_token.json")"
 check "server: settings" '{"auth":{"type":"oauth-personal"}}' "$(cat "$gh/antigravity-acp/settings.json")"
+rm -f "$gh/config/hooks.json"
+run agy-acp >/dev/null
+check "server: no hooks file" absent "$( [ -e "$gh/config/hooks.json" ] && echo present || echo absent)"
 
 [ "$fail" = 0 ] && echo "cli.test.sh: all passed"
 exit "$fail"
