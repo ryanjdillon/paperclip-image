@@ -29,23 +29,58 @@ export function leaseDir(config: SshSandboxConfig, providerLeaseId: string): str
 /** Every command of a lease carries this variable, set to the lease ID, so stop can find its processes. */
 export const LEASE_ENV = "PAPERCLIP_SANDBOX_LEASE";
 
+/** Where the stop script also writes its log lines, if it can: the runner pod's log. */
+export const POD_LOG = "/proc/1/fd/1";
+
 /**
  * Ends every process of the login user that belongs to the lease: its working
  * directory is in the lease directory (also through a symlink), or its
- * environment has LEASE_ENV for the lease. TERM first, then KILL until none is
- * left. Exits 1 if a process is still there, so that no receipt is given for
- * work that still runs.
+ * environment has LEASE_ENV for the lease. Before the first signal, each one
+ * gets one line on stdout, in the format of the runner's run guard (DIL-1204),
+ * so that one alert matches both:
+ *   run-guard: event=leftover run=- agent=- lease=<id> pid= comm= age_s= cwd= match=cwd|tag signal=SIGTERM
+ * The line names the process by its command name only, never its arguments.
+ * TERM first, then KILL until none is left. Exits 1 if a process is still
+ * there (each gets a line with result=survived), so that no receipt is given
+ * for work that still runs.
  */
-export function stopProcessesScript(dir: string, providerLeaseId: string): string {
+export function stopProcessesScript(dir: string, providerLeaseId: string, podLog: string = POD_LOG): string {
   return [
     `d=${shellQuote(dir)}`,
+    `lease=${shellQuote(providerLeaseId)}`,
     `tag=${shellQuote(`${LEASE_ENV}=${providerLeaseId}`)}`,
+    `pod=${shellQuote(podLog)}`,
     'real=$(cd "$d" 2>/dev/null && pwd -P) || real="$d"',
+    "logged=' '",
+    // owned <dir>: sets m to the match, cwd or tag.
     "owned() {",
     '  [ -O "$1" ] || return 1',
     '  c=$(readlink "$1/cwd" 2>/dev/null) || return 1',
+    '  m=cwd',
     '  case "$c" in "$d"|"$d"/*|"$real"|"$real"/*) return 0;; esac',
+    '  m=tag',
     '  grep -qzxF -- "$tag" "$1/environ" 2>/dev/null',
+    "}",
+    // q <value>: the value, in double quotes if it has a space, a quote or =.
+    "q() {",
+    '  case "$1" in',
+    '    "") printf %s - ;;',
+    String.raw`    *[[:space:]\"=\\]*) printf '"%s"' "$(printf %s "$1" | sed 's/["\\]/\\&/g')" ;;`,
+    '    *) printf %s "$1" ;;',
+    "  esac",
+    "}",
+    // log <pid> <last field>
+    "log() {",
+    String.raw`  comm=$(tr -d '\n' <"/proc/$1/comm" 2>/dev/null)`,
+    '  st=$(cat "/proc/$1/stat" 2>/dev/null); st=${st##*) }',
+    '  age=-',
+    '  if [ -n "$st" ]; then',
+    '    start=$(printf %s "$st" | cut -d" " -f20)',
+    '    read -r up _ </proc/uptime && age=$(( ${up%.*} - start / 100 ))',
+    "  fi",
+    '  line="run-guard: event=leftover run=- agent=- lease=$(q "$lease") pid=$1 comm=$(q "$comm") age_s=$age cwd=$(q "$c") match=$m $2"',
+    String.raw`  printf '%s\n' "$line"`,
+    String.raw`  { printf '%s\n' "$line" >>"$pod"; } 2>/dev/null || true`,
     "}",
     "signal_all() {",
     "  n=0",
@@ -53,6 +88,7 @@ export function stopProcessesScript(dir: string, providerLeaseId: string): strin
     '    pid=${p#/proc/}',
     '    [ "$pid" = "$$" ] && continue',
     '    owned "$p" || continue',
+    '    case "$logged" in *" $pid "*) ;; *) log "$pid" "signal=SIG$1"; logged="$logged$pid " ;; esac',
     '    kill -"$1" "$pid" 2>/dev/null && n=$((n + 1))',
     "  done",
     "}",
@@ -63,6 +99,11 @@ export function stopProcessesScript(dir: string, providerLeaseId: string): strin
     "  signal_all KILL",
     '  [ "$n" -eq 0 ] && exit 0',
     "  sleep 1",
+    "done",
+    "for p in /proc/[0-9]*; do",
+    '  pid=${p#/proc/}',
+    '  [ "$pid" = "$$" ] && continue',
+    '  owned "$p" && log "$pid" result=survived',
     "done",
     'echo "processes of the lease are still running" >&2',
     "exit 1",
@@ -95,6 +136,8 @@ function describe(result: { exitCode: number | null; timedOut: boolean; stderr: 
 }
 
 export function createPlugin(runner: RemoteRunner, newId: () => string = randomUUID): PaperclipPlugin {
+  // The plugin's logger, from setup. The stop script's leftover lines go to it.
+  let logger: { warn(message: string): void } | undefined;
   async function control(config: SshSandboxConfig, script: string) {
     return await runner.run(config, {
       command: "sh",
@@ -124,7 +167,14 @@ export function createPlugin(runner: RemoteRunner, newId: () => string = randomU
     if (!providerLeaseId) return;
     const config = runtimeConfig(rawConfig);
     const dir = leaseDir(config, providerLeaseId);
-    await mustControl(config, stopProcessesScript(dir, providerLeaseId), `stop the processes of ${providerLeaseId}`);
+    const stopped = await mustControl(
+      config,
+      stopProcessesScript(dir, providerLeaseId),
+      `stop the processes of ${providerLeaseId}`,
+    );
+    for (const line of stopped.stdout.split("\n")) {
+      if (line.startsWith("run-guard: ")) logger?.warn(line);
+    }
     if (retain) return { providerLeaseId, state: "stopped" };
     await mustControl(config, `rm -rf -- ${shellQuote(dir)}`, `remove ${dir}`);
     return { providerLeaseId, state: "destroyed" };
@@ -132,6 +182,7 @@ export function createPlugin(runner: RemoteRunner, newId: () => string = randomU
 
   return definePlugin({
     async setup(ctx) {
+      logger = ctx.logger;
       ctx.logger.info("SSH sandbox provider ready");
     },
 

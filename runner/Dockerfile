@@ -95,6 +95,29 @@ RUN npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" \
  && npm cache clean --force \
  && pi --version \
  && rm -rf /root/.pi
+# The run guard (DIL-1204): claude, pi and the agy ACP server run through
+# it. It ends a run that takes too long or gives no output, and stops the
+# processes that a run leaves behind. Its tests run here. It comes after the
+# CLI installs, so a change to it does not install them again.
+COPY run-guard /usr/local/lib/run-guard
+RUN cd /usr/local/lib/run-guard \
+ && node --test run-guard.test.mjs \
+ && rm run-guard.test.mjs \
+ && chmod 755 run-guard.mjs \
+ && chmod -R go-w,a+rX /usr/local/lib/run-guard \
+ && ln -s /usr/local/lib/run-guard/run-guard.mjs /usr/local/bin/run-guard \
+ && [ "$(run-guard sh -c 'echo ok; exit 3'; echo "rc=$?")" = "$(printf 'ok\nrc=3')" ]
+# claude through the guard (claude.sh).
+COPY claude.sh /tmp/claude.sh
+RUN real=$(readlink -f /usr/local/bin/claude) \
+ && test -x "$real" \
+ && rm /usr/local/bin/claude \
+ && sed "s|@CLAUDE_REAL@|$real|" /tmp/claude.sh >/usr/local/bin/claude \
+ && chmod 755 /usr/local/bin/claude \
+ && rm /tmp/claude.sh \
+ && ! grep -q @CLAUDE_REAL@ /usr/local/bin/claude \
+ && claude --version \
+ && rm -rf /root/.claude /root/.claude.json
 # A slot cap in front of pi (pi-slot.sh): at most `max-concurrent` pi runs at
 # once, because the pi agents share one gateway key.
 COPY pi-slot.sh /tmp/pi-slot.sh

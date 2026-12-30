@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -77,10 +77,24 @@ describe("stopProcessesScript", () => {
     const ends = [exited(inside), exited(moved), exited(stubborn)];
     try {
       await new Promise((resolve) => setTimeout(resolve, 200));
-      const result = spawnSync("sh", ["-c", stopProcessesScript(dir, leaseId)], { encoding: "utf8" });
+      const podLog = path.join(root, "pod.log");
+      await writeFile(podLog, "");
+      const result = spawnSync("sh", ["-c", stopProcessesScript(dir, leaseId, podLog)], { encoding: "utf8" });
       expect(result.stderr).toBe("");
       expect(result.status).toBe(0);
       expect(await Promise.all(ends)).toEqual(["SIGTERM", "SIGTERM", "SIGKILL"]);
+      // One line per process, before the first signal, in the run guard's format.
+      const lines = result.stdout.trim().split("\n");
+      // The stubborn loop's own short sleeps can be there too.
+      for (const l of lines) expect(l).toMatch(/^run-guard: event=leftover run=- agent=- lease=\S+ pid=\d+ comm=\S+ age_s=\d+ cwd=\S+ match=(cwd|tag) signal=SIG(TERM|KILL)$/);
+      const line = (pid: number | undefined, match: string, comm: string) =>
+        new RegExp(
+          `^run-guard: event=leftover run=- agent=- lease=${leaseId} pid=${pid} comm=${comm} age_s=\\d+ cwd=\\S+ match=${match} signal=SIGTERM$`,
+        );
+      expect(lines.find((l) => l.includes(`pid=${inside.pid} `))).toMatch(line(inside.pid, "cwd", "sleep"));
+      expect(lines.find((l) => l.includes(`pid=${moved.pid} `))).toMatch(line(moved.pid, "tag", "sleep"));
+      expect(lines.find((l) => l.includes(`pid=${stubborn.pid} `))).toMatch(line(stubborn.pid, "cwd", "sh"));
+      expect(await readFile(podLog, "utf8")).toBe(result.stdout);
       expect(bystander.exitCode ?? bystander.signalCode).toBeNull();
       expect(otherTag.exitCode ?? otherTag.signalCode).toBeNull();
     } finally {
@@ -88,6 +102,26 @@ describe("stopProcessesScript", () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("quotes a working directory with a space in the log line", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "sandbox-ssh-stop-"));
+    const dir = path.join(root, leaseId);
+    await mkdir(path.join(dir, "a b"), { recursive: true });
+    const child = spawn("sleep", ["30"], { cwd: path.join(dir, "a b"), stdio: "ignore" });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const result = spawnSync("sh", ["-c", stopProcessesScript(dir, leaseId, "/nonexistent/pod.log")], {
+        encoding: "utf8",
+      });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).toContain(` comm=sleep `);
+      expect(result.stdout).toContain(` cwd="${dir}/a b" match=cwd signal=SIGTERM\n`);
+    } finally {
+      child.kill("SIGKILL");
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("exits at once when nothing runs", () => {
     const result = spawnSync("sh", ["-c", stopProcessesScript("/nonexistent/lease", leaseId)], { encoding: "utf8" });
@@ -165,6 +199,16 @@ describe("leases", () => {
     const receipt = await plugin.onEnvironmentReleaseLease!({ ...base, providerLeaseId: leaseId });
     expect(receipt).toEqual({ providerLeaseId: leaseId, state: "destroyed" });
     expect(runner.scripts()).toEqual([stopProcessesScript(remoteCwd, leaseId), `rm -rf -- '${remoteCwd}'`]);
+  });
+
+  it("sends the stop script's leftover lines to the plugin logger", async () => {
+    const line = `run-guard: event=leftover run=- agent=- lease=${leaseId} pid=7 comm=sleep age_s=3 cwd=/x match=tag signal=SIGTERM`;
+    const { plugin } = setup([ok(`${line}\nother output\n`)]);
+    const warned: string[] = [];
+    const logger = { info() {}, warn: (m: string) => warned.push(m), error() {}, debug() {} };
+    await plugin.setup!({ logger } as unknown as Parameters<NonNullable<typeof plugin.setup>>[0]);
+    await plugin.onEnvironmentStopLease!({ ...base, providerLeaseId: leaseId });
+    expect(warned).toEqual([line]);
   });
 
   it("keeps the files for stop_and_retain and for stop", async () => {

@@ -368,8 +368,11 @@ export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
 # to the server, waits for it, and exits with its status.
 # Paperclip's process-session wrapper stops a session with TERM to this
 # shell, then KILL after 3 s. KILL ends this shell and frees the slot while
-# the server can still run; the lease's end stops every process of the
-# lease (sandbox-ssh, stopProcessesScript).
+# the server can still run. The run guard (run-guard/run-guard.mjs,
+# DIL-1204) between this shell and the filter sees that its parent is gone
+# and stops every process of the run, and the lease's end stops every
+# process of the lease (sandbox-ssh, stopProcessesScript). The guard also
+# ends a run that takes too long or gives no output.
 exec 3<&0
 child=
 pending=
@@ -403,7 +406,7 @@ if [ "$kind" = cli ]; then
 else
   set -- "$real" --uid= "$@"
 fi
-/usr/local/bin/node /usr/local/lib/agy-acp/mcp-filter.mjs "$@" <&3 3<&- 9<&- &
+/usr/local/bin/run-guard /usr/local/bin/node /usr/local/lib/agy-acp/mcp-filter.mjs "$@" <&3 3<&- 9<&- &
 child=$!
 exec 3<&-
 if [ -n "$pending" ]; then

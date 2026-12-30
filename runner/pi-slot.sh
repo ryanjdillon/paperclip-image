@@ -10,10 +10,14 @@
 # slot. The lock files are opened for append, so a symlink planted in their
 # place cannot truncate anything. It is a cooperative limit (an agent on the
 # runner can get around it); the upstream's own limit is the hard one.
+# pi runs through the run guard (run-guard/run-guard.mjs, DIL-1204), which
+# ends a run that takes too long or gives no output, and stops the processes
+# that the run leaves behind.
 # Installed as /usr/local/bin/pi by the Dockerfile, which fills in the real pi.
 set -eu
 
 real=@PI_REAL@
+guard=/usr/local/bin/run-guard
 
 # The image's own pi extensions: web_search (DIL-994) and the MCP tools
 # (mcp.ts, DIL-1089). Paperclip's pi_local adapter starts pi with
@@ -156,7 +160,7 @@ while :; do
     exec 9>>"$dir/$i"
     if flock -n 9; then
       rc=0
-      "$real" "$@" 9>&- || rc=$?
+      "$guard" "$real" "$@" 9>&- || rc=$?
       exit "$rc"
     fi
     exec 9>&-
