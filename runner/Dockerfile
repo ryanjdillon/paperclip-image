@@ -380,6 +380,33 @@ RUN ln -s /usr/local/lib/paperclip-shims/env /usr/local/bin/env \
  && /usr/local/bin/printenv | grep -qx SHIM_TEST \
  && ! /usr/local/bin/printenv | grep -q secret \
  && [ "$(sh -lc 'command -v env')" = /usr/local/bin/env ]
+# Shell startup files (DIL-1205): every run sources ~/.profile and the
+# others (Paperclip's ssh driver, sandbox-ssh, bash), and every run can write
+# the home. So the deployment mounts a read-only file over each one, and the
+# entrypoint does not start sshd unless startup-files-check finds them all
+# mounted read-only. The test runs here with the same kind of mount (a
+# read-only bind of a root-owned file in the agent-owned home), as the agent
+# user: no write, truncate, delete, rename or replace gets through, the next
+# run sources nothing planted, a home without the mounts fails the check,
+# and the check refuses each bad case. startup-file is the content that the
+# deployment mounts.
+COPY --chown=0:0 --chmod=755 startup-files-check.sh /usr/local/bin/startup-files-check
+COPY --chown=0:0 --chmod=644 startup-files.test.sh /tmp/startup-files.test.sh
+RUN \
+    --mount=type=bind,source=startup-file,target=/home/node/.profile \
+    --mount=type=bind,source=startup-file,target=/home/node/.bash_profile \
+    --mount=type=bind,source=startup-file,target=/home/node/.bash_login \
+    --mount=type=bind,source=startup-file,target=/home/node/.bashrc \
+    --mount=type=bind,source=startup-file,target=/home/node/.bash_logout \
+    --mount=type=bind,source=startup-file,target=/home/node/.zshenv \
+    --mount=type=bind,source=startup-file,target=/home/node/.zprofile \
+    --mount=type=bind,source=startup-file,target=/home/node/.zshrc \
+    --mount=type=bind,source=startup-file,target=/home/node/.zlogin \
+    --mount=type=bind,source=startup-file,target=/home/node/.zlogout \
+    setpriv --reuid=20100 --regid=20100 --clear-groups \
+      env -i HOME=/home/node PATH=/usr/local/bin:/usr/bin:/bin \
+      sh /tmp/startup-files.test.sh /usr/local/bin/startup-files-check \
+ && rm /tmp/startup-files.test.sh
 COPY sshd_config /etc/ssh/sshd_config
 # git over SSH to GitHub on port 443, with pinned host keys, for the jobs
 # that use this image with a read-only deploy key at /run/secrets/git/skrap/key
