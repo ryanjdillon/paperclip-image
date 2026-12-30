@@ -86,6 +86,58 @@ The runner itself:
   list, so model changes need no runner restart.
 - Agent CLIs: Claude Code and pi (`pi_local`, run offline: no version
   checks, telemetry or tool downloads).
+- Run guard (`runner/run-guard/run-guard.mjs`, `/usr/local/bin/run-guard`,
+  DIL-1204): `claude` (a shim, `runner/claude.sh`), `pi` (`pi-slot.sh`) and
+  the agy ACP server and CLI (`agy-acp.sh`) start the real program through
+  it. Paperclip's legacy `ssh` environment, which every claude and pi agent
+  uses, has no time limit, no silence limit and no cleanup at the end of a
+  run, and its cancel stops only the local `ssh`.
+  - The guard starts the program in a new session, stays its parent, gives
+    it its stdin and relays its stdout and stderr.
+  - Limits, in seconds, from the agent's env; 0 turns a limit off:
+    `RUN_GUARD_MAX_S` (default 14400, 4 h) for the whole run, and
+    `RUN_GUARD_SILENT_S` (default 900, 15 min) for a time with no output
+    and no CPU work. A long tool call (a build, a test suite) can give no
+    output for a long time, so CPU work of the run's processes also resets
+    the silence clock: at least `RUN_GUARD_BUSY_PCT` (default 5) percent of
+    one core over one check (every 5 s at most). A process that waits (a
+    `sleep`, a lost socket, a timer) uses no CPU. `RUN_GUARD_BUSY_PCT=0`
+    makes only output count. At a limit the guard logs `event=silent` or
+    `event=max_time`, sends TERM to the program's process group, KILL
+    after 5 s, and exits 124 with the reason on stderr.
+  - The run ends when the program exits, when the guard's parent goes away
+    (the SSH session ended; checked each second), or when its stdout or
+    stderr is closed (exit 129 for the last two). Then the guard stops the
+    run's processes. A process is the run's if it has the same user and it
+    is in the program's session, or its environment has
+    `RUN_GUARD_TAG=<run>.<guard pid>` (the guard gives the tag to the
+    program, so a process that starts its own session keeps it), or
+    `RUN_GUARD_WORKSPACE` is set and the process started after the guard,
+    has no tag and works in that directory. The last one is off by default:
+    legacy runs share repositories such as `~/skrap`, and two runs at the
+    same time must not stop each other's processes. The guard, its parents,
+    `sshd`, PID 1 and processes with the tag of another live guard never
+    match. Each match gets one log line, then TERM; after 2 s, KILL, up to 5
+    rounds; a process that is still there gets one more line with
+    `result=survived`.
+  - At start, the guard also stops the processes whose `RUN_GUARD_TAG`
+    names a guard that is gone (`match=stale`): the leftovers of a guard
+    that got KILL.
+  - A guard inside a guarded run (claude started by a pi run) only runs the
+    program; the outer guard owns the run.
+  - Log lines go to stderr and to the pod log (`/proc/1/fd/1`, if the agent
+    user can write it), one line for each process, so an alert can match
+    `run-guard: event=leftover`:
+    `run-guard: event=leftover run=<PAPERCLIP_RUN_ID> agent=<PAPERCLIP_AGENT_ID> pid= comm= age_s= cwd= match=sid|tag|cwd|stale signal=SIGTERM`.
+    A line names a process by its command name only, never its arguments.
+    The `ssh-sandbox` driver writes the same line for each process that it
+    stops at the end of a lease (`sandbox-ssh/src/plugin.ts`).
+  - A process that clears its environment and leaves the session is not
+    found. The agent is the same user as the guard, so it can also kill
+    the guard; its leftovers are then stopped at the start of the next run.
+    This stops accidents, not a hostile agent.
+  - Its tests (`runner/run-guard/run-guard.test.mjs`) run in the image
+    build.
 - Google Antigravity's ACP server (`agy-acp`, `runner/agy-acp.sh`), for a
   `gemini_local` agent with `agentCommand: agy-acp`. It uses a Google sign-in
   (a Gemini subscription), so it needs no API key.
@@ -196,8 +248,10 @@ The runner itself:
       started (after its exec: sh loses a signal between fork and exec).
     - Paperclip's process-session wrapper stops a session with TERM to
       `agy-acp`, then KILL after 3 s. KILL frees the slot while the server
-      can still run for a moment. In the `ssh-sandbox` environment the end
-      of the lease then stops every process of the lease (TERM, then KILL).
+      can still run for a moment. The run guard between the shell and the
+      filter then sees that its parent is gone and stops every process of
+      the run. In the `ssh-sandbox` environment the end of the lease also
+      stops every process of the lease (TERM, then KILL).
     - `runner/agy-acp/slot.test.sh` runs in the image build. It shows that
       a second start waits until the first one ends.
   - The broker terminates TLS for `oauth2.googleapis.com` and the two
@@ -894,7 +948,8 @@ Run one runner per trust level, and allow port 2222 only from the Paperclip
 server.
 
 When the server's SSH client dies mid-run, the agent gets no hang-up signal
-(there is no TTY); it runs until its next write fails, and tini reaps it.
+(there is no TTY). The run guard sees that its parent is gone, or that its
+output is closed, and stops the run's processes; tini reaps them.
 
 ## ARC runner
 

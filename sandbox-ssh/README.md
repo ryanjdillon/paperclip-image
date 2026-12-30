@@ -29,6 +29,13 @@ its process-session bridge. This plugin sends those commands over SSH.
   symlink). They send TERM, then KILL until none is left, and fail if a
   process stays. A release then removes the directory. `stop_and_retain`
   keeps it.
+- Before the first signal, stop writes one line for each process, in the
+  format of the runner's run guard (DIL-1204), so that one alert matches
+  both: `run-guard: event=leftover run=- agent=- lease=<id> pid= comm=
+  age_s= cwd= match=cwd|tag signal=SIGTERM`. The plugin logs each line as a
+  warning, and the script also writes it to the runner's pod log
+  (`/proc/1/fd/1`) if it can. A process that is still there at the end gets
+  one more line with `result=survived`.
 - The driver's own commands (mkdir, test, stop, rm) read no profile and use
   `PATH=/usr/bin:/bin`. Every lease can write the shared home, so a profile
   must not steer them. Only the host's commands read the profiles.
