@@ -17,6 +17,16 @@
   ],
   "packageRules": [
     {
+      "description": "The sandbox-ssh worker bundles the plugin SDK, so the @paperclipai pins must match the server's Paperclip release (sandbox-ssh/README.md). Bump them by hand with the server image.",
+      "matchFileNames": [
+        "sandbox-ssh/**"
+      ],
+      "matchPackageNames": [
+        "@paperclipai/**"
+      ],
+      "enabled": false
+    },
+    {
       "description": "pi breaks its CLI between 0.x minors; bump it only with Paperclip's pi_local adapter pin (SANDBOX_INSTALL_COMMAND).",
       "matchPackageNames": [
         "@earendil-works/pi-coding-agent"
