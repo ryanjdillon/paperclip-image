@@ -1,15 +1,18 @@
 #!/bin/sh
 # pi through a slot: at most N pi processes run at once on this runner. Its
-# pi agents share one gateway key whose upstream allows a few parallel
-# requests (airouter: 3, shared with other clients), so a busy board must not
-# take them all. N comes from the deployment's pi mount (`max-concurrent`,
-# 1 to 16), default 2. A run that finds every slot busy waits for one.
+# pi agents share one gateway key with other clients. airouter has no limit
+# on parallel requests, only a maximum request rate and a cache-hit
+# requirement (owner, 2026-12-30), so the slots are our own limit: a busy
+# board must not use up the shared request rate. N comes from the
+# deployment's pi mount (`max-concurrent`, 1 to 16), default 2. A run that
+# finds every slot busy waits for one.
 #
 # This shell holds the slot's lock and runs pi with the lock's descriptor
 # closed, so a background process that a run leaves behind does not keep the
 # slot. The lock files are opened for append, so a symlink planted in their
 # place cannot truncate anything. It is a cooperative limit (an agent on the
-# runner can get around it); the upstream's own limit is the hard one.
+# runner can get around it); the gateway's and the upstream's rate limits
+# are the hard ones.
 # pi runs through the run guard (run-guard/run-guard.mjs, DIL-1204), which
 # ends a run that takes too long or gives no output, and stops the processes
 # that the run leaves behind.
