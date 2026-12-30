@@ -3,8 +3,7 @@
 #
 # The home persists across restarts and every run writes to it as the same
 # user, so anything that would execute or steer a later run is reset here:
-# shell startup files (sourced by Paperclip's driver before every command,
-# and by bash), Claude Code's user settings, memory and extensions, pi's user
+# Claude Code's user settings, memory and extensions, pi's user
 # config, extensions and skills (~/.pi, ~/.agents), git's user config, and
 # ~/.ssh. Neither CLI keeps sessions there over SSH: Paperclip passes them
 # per run. Paths are removed with rm -rf, so a planted
@@ -20,6 +19,12 @@
 # profiles and fetcher cache are reset too (nothing needs a profile: `nix
 # develop` does not use one, and none is on PATH). Python's user site-packages
 # and pip/uv config go as well (a .pth file there runs on every python start).
+#
+# Shell startup files (~/.profile and the others, DIL-1205) are not reset
+# here: Paperclip's driver sources them before every command, so a reset at
+# start would leave them open to every run until the next restart. The
+# deployment mounts a read-only file over each one instead, and
+# startup-files-check refuses to start without those mounts.
 set -eu
 
 keys=${KEYS_DIR:-/keys}
@@ -33,13 +38,12 @@ if [ "$(stat -c %u "$HOME")" != "$(id -u)" ]; then
 fi
 chmod 700 "$HOME"
 
+if ! /usr/local/bin/startup-files-check; then
+  echo "entrypoint: the shell startup files are not locked; not starting sshd" >&2
+  exit 1
+fi
+
 for path in \
-  .profile \
-  .bashrc \
-  .bash_profile \
-  .bash_login \
-  .zprofile \
-  .zshrc \
   .ssh \
   .gitconfig \
   .config/git \

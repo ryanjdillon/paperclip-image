@@ -1,0 +1,3 @@
+# Read-only (DIL-1205). The runner mounts this file over each shell startup
+# file in the home, so no run can change what a later run sources. The
+# runner's environment is in /etc/profile.d/paperclip-runner.sh.

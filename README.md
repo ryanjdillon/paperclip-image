@@ -48,6 +48,9 @@ The runner itself:
   `authorized_keys`) with a mode UID 20100 can read (`0444`, or `0440` with
   `fsGroup: 20100`). The entrypoint copies the host key to `/tmp/sshd` and
   `authorized_keys` to `~/.ssh`.
+- Mount a read-only file over each shell startup file in `/home/node`
+  (DIL-1205; see [Shell startup files](#shell-startup-files)). Without
+  these mounts the entrypoint does not start sshd.
 - Mount a volume at `/home/node` (workspaces and Claude Code's session state).
   It must be owned by UID 20100 and not group- or world-writable, or sshd's
   StrictModes refuses every login; the entrypoint exits with a clear message
@@ -774,10 +777,11 @@ The runner itself:
 Runs on one runner share a UID and a persistent home. One run can read
 another's environment through `/proc` while both are live, and **between
 restarts anything one run leaves in the home applies to every later run**:
-shell startup files, Claude Code settings and extensions, git config, files
-and git hooks in reused workspaces, and other agents' session transcripts.
+Claude Code settings and extensions, git config, files and git hooks in
+reused workspaces, and other agents' session transcripts. Shell startup
+files are the exception: they are locked (see below).
 
-On start the entrypoint removes the shell startup files, Claude Code's user
+On start the entrypoint removes Claude Code's user
 settings, memory and extensions, its user-scope MCP servers, pi's user config
 (`~/.pi`, `~/.agents`), git's user config and `~/.npmrc`, Nix's user
 and nixpkgs config, registry, profiles and fetcher cache, Python's user
@@ -788,11 +792,65 @@ dash shell protects only commands that source no profile, such as the
 sandbox-ssh driver's housekeeping. Paperclip's ssh driver sources
 `/etc/profile`, `~/.profile`, `~/.bash_profile` (or else `~/.bashrc`) and
 `~/.zprofile` before each command. sandbox-ssh sources `/etc/profile` and
-`~/.profile` before an agent's command. So a startup file that one run
-writes still applies to later runs until the next restart. Python
+`~/.profile` before an agent's command. A startup file that one run writes
+would thus steer every later run of every agent on the runner, before any
+wrapper (`claude`, `pi`, `agy-acp`) starts: for example a fake `claude`
+first on PATH, or `AGY_ACP_ALLOW_SUBAGENTS=1`. So the startup files are
+locked, not reset (DIL-1205); see [Shell startup files](#shell-startup-files).
+`/etc/profile` and `/etc/profile.d` are in the image and root-owned. Python
 ignores user site-packages anyway (`PYTHONNOUSERSITE`).
 Workspaces and session transcripts (`~/.claude/projects`, needed to resume)
 are kept. The host private key is readable by runs too (same UID).
+
+#### Shell startup files
+
+The deployment must mount a read-only, root-owned file over each of these
+paths in `/home/node` (`startup-files-check --list` prints them):
+
+`.profile`, `.bash_profile`, `.bash_login`, `.bashrc`, `.bash_logout`,
+`.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`, `.zlogout`
+
+`runner/startup-file` is the content to mount (a comment only). In
+Kubernetes, put it in a ConfigMap and mount its key with `subPath` and
+`readOnly: true` at each path. The entrypoint runs `startup-files-check`
+before it resets the home, and does not start sshd unless each path is a regular
+file (not a symlink), a mount point whose visible mount is read-only, and
+not writable by the agent user.
+
+Why mounts, and not root-owned files or a reset:
+
+- A root-owned file in the home is not enough. The agent user owns
+  `/home/node`, and the owner of a directory can rename or delete any file
+  in it, and then write a new one. The sticky bit does not stop the owner of
+  the directory either.
+- The kernel refuses to unlink or rename a mount point (EBUSY), also for the
+  owner of the directory, and refuses writes to a read-only mount. The agent
+  user has no capabilities, so it cannot unmount. A mount in a new user
+  namespace is not visible to other runs.
+- A reset is not enough. The driver sources the files before the wrapper
+  starts, so a reset in a wrapper comes too late for a fake `claude` on
+  PATH. A reset when a run ends misses a background process that writes the
+  file later, and every run that starts while the file is planted.
+- Kubernetes creates the mount point files in the home volume. If a path is
+  already a symlink there, the mount follows it and `~/.profile` stays a
+  symlink that a run can replace. The check refuses a symlink, so the runner
+  does not start. Remove the paths in the root initContainer, before the
+  runner container starts, so a stale file or symlink cannot block a start.
+
+`ENV` and `BASH_ENV` cannot be set by a run for a later run: sshd starts
+each session with a clean environment and ignores `~/.ssh/environment`
+(`PermitUserEnvironment no`), and dash reads `ENV` only when interactive.
+
+For a local `docker run`, mount the file at each path, with a volume (not
+a tmpfs) at `/home/node`:
+
+```sh
+img=ghcr.io/ryanjdillon/paperclip-agent-runner@sha256:...
+for f in $(docker run --rm --entrypoint startup-files-check "$img" --list); do
+  set -- "$@" -v "$PWD/runner/startup-file:/home/node/$f:ro"
+done
+docker run "$@" -v runner-home:/home/node ... "$img"
+```
 
 In single-user mode the agent user owns the Nix store: a run can make a store
 path writable and change it, or edit the database. At every start, before
