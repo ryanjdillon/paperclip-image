@@ -38,12 +38,16 @@
 // The broker never logs the header or the secret. Such a caller can also use
 // the chain to agent-egress, which it can reach directly anyway; that proxy
 // holds no secret.
+//
+// The broker counts the 429s from cloudcode-pa, logs one event line for each,
+// and serves the counts as Prometheus metrics on a second port (DIL-1174,
+// createQuotaCounter below).
 import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 
@@ -280,14 +284,158 @@ export function isNetworkError(error) {
   return error?.constructor === Error;
 }
 
+// Upstream 429s (DIL-1174). Antigravity has no quota API, so a 429 from
+// cloudcode-pa is the only quota signal. The broker counts each one, keeps
+// the reset time that Google sends, and writes one event line that the quota
+// controller (DIL-1175) can read from the pod log.
+//
+// The most bytes of a 429 body that the broker reads for the reset time. A
+// Google error is about 1 KiB. The client gets the whole body in all cases.
+export const MAX_ERROR_BODY_BYTES = 64 * 1024;
+// The most label values of each kind. A model name comes from the request
+// body, so an agent could vary it; above the cap the label is "other".
+export const MAX_MODEL_LABELS = 32;
+export const MAX_REASON_LABELS = 16;
+const LABEL_VALUE = /^[A-Za-z0-9._-]{1,64}$/;
+const REASON_VALUE = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+/** The top-level `model` of a v1internal request body, or "unknown". */
+export function requestModel(body) {
+  if (!body?.length) return "unknown";
+  try {
+    const model = JSON.parse(body.toString("utf8"))?.model;
+    return typeof model === "string" && LABEL_VALUE.test(model) ? model : "unknown";
+  } catch { return "unknown"; }
+}
+
+/** Seconds in a Go duration ("119h36m35.4s") or a protobuf one ("30s"), or null. */
+export function durationSeconds(text) {
+  if (typeof text !== "string" || !/^(?:\d+(?:\.\d+)?(?:ms|h|m|s))+$/.test(text)) return null;
+  const unit = { ms: 0.001, h: 3600, m: 60, s: 1 };
+  let total = 0;
+  for (const [, amount, name] of text.matchAll(/(\d+(?:\.\d+)?)(ms|h|m|s)/g)) total += Number(amount) * unit[name];
+  return total;
+}
+
+/**
+ * The reason and the reset time of a 429, from Google's error body
+ * (google.rpc.Status with ErrorInfo and RetryInfo details) and the
+ * retry-after header. The order: ErrorInfo quotaResetDelay, ErrorInfo
+ * quotaResetTimeStamp, RetryInfo retryDelay, retry-after. agy reads the
+ * same ErrorInfo fields (acp_server/ccpa_connection/quota_errors.py in agy
+ * 1.4.3). retryAfterSeconds and resetAt are null when none of them is set.
+ */
+export function parseQuotaError(text, retryAfterHeader, now = Date.now()) {
+  let status = null;
+  try {
+    const parsed = JSON.parse(text);
+    status = (Array.isArray(parsed) ? parsed[0] : parsed)?.error ?? null;
+  } catch { /* not JSON: only the header can help */ }
+  const details = Array.isArray(status?.details) ? status.details : [];
+  const info = details.find((d) => typeof d?.["@type"] === "string" && d["@type"].endsWith("google.rpc.ErrorInfo"));
+  const retry = details.find((d) => typeof d?.["@type"] === "string" && d["@type"].endsWith("google.rpc.RetryInfo"));
+  const reasonText = info?.reason ?? status?.status;
+  const reason = typeof reasonText === "string" && REASON_VALUE.test(reasonText) ? reasonText : "unknown";
+  let seconds = durationSeconds(info?.metadata?.quotaResetDelay);
+  if (seconds === null) {
+    const stamp = Date.parse(info?.metadata?.quotaResetTimeStamp ?? "");
+    if (Number.isFinite(stamp) && stamp > now) seconds = (stamp - now) / 1000;
+  }
+  seconds ??= durationSeconds(retry?.retryDelay);
+  if (seconds === null && /^\d{1,9}$/.test(retryAfterHeader ?? "")) seconds = Number(retryAfterHeader);
+  if (seconds === null) return { reason, retryAfterSeconds: null, resetAt: null };
+  const rounded = Math.ceil(seconds);
+  return { reason, retryAfterSeconds: rounded, resetAt: new Date(now + rounded * 1000).toISOString() };
+}
+
+/**
+ * Counts upstream 429s. record() writes the event line and updates the
+ * metrics; metrics() gives them in the Prometheus text format:
+ *
+ * - agy_broker_upstream_429_total{model,reason}: counter;
+ * - agy_broker_upstream_429_last_timestamp_seconds{model}: the time of the
+ *   last 429;
+ * - agy_broker_quota_reset_timestamp_seconds{model}: the reset time of the
+ *   last 429 that had one.
+ */
+export function createQuotaCounter({ logger = log, now = Date.now } = {}) {
+  const totals = new Map();
+  const last = new Map();
+  const resets = new Map();
+  const models = new Set();
+  const reasons = new Set();
+  const capped = (set, value, max) => {
+    if (set.has(value)) return value;
+    if (set.size >= max) return "other";
+    set.add(value);
+    return value;
+  };
+  return {
+    record({ host, path, model, reason, retryAfterSeconds, resetAt }) {
+      const m = capped(models, model, MAX_MODEL_LABELS);
+      const r = capped(reasons, reason, MAX_REASON_LABELS);
+      const key = `${m}\u0000${r}`;
+      totals.set(key, (totals.get(key) ?? 0) + 1);
+      const time = now();
+      last.set(m, time);
+      if (resetAt) resets.set(m, Date.parse(resetAt));
+      // One line of JSON after the word "event": the controller parses it.
+      // It holds no header, token or prompt text.
+      logger("event", JSON.stringify({
+        event: "upstream_429", time: new Date(time).toISOString(), host, path, model: m, reason: r,
+        retryAfterSeconds, resetAt,
+      }));
+    },
+    metrics() {
+      const lines = [
+        "# HELP agy_broker_upstream_429_total Upstream 429 responses from cloudcode-pa.",
+        "# TYPE agy_broker_upstream_429_total counter",
+      ];
+      for (const [key, value] of totals) {
+        const [m, r] = key.split("\u0000");
+        lines.push(`agy_broker_upstream_429_total{model="${m}",reason="${r}"} ${value}`);
+      }
+      lines.push(
+        "# HELP agy_broker_upstream_429_last_timestamp_seconds Time of the last upstream 429.",
+        "# TYPE agy_broker_upstream_429_last_timestamp_seconds gauge",
+      );
+      for (const [m, time] of last) lines.push(`agy_broker_upstream_429_last_timestamp_seconds{model="${m}"} ${time / 1000}`);
+      lines.push(
+        "# HELP agy_broker_quota_reset_timestamp_seconds Reset time that the last upstream 429 gave.",
+        "# TYPE agy_broker_quota_reset_timestamp_seconds gauge",
+      );
+      for (const [m, time] of resets) lines.push(`agy_broker_quota_reset_timestamp_seconds{model="${m}"} ${time / 1000}`);
+      return `${lines.join("\n")}\n`;
+    },
+  };
+}
+
+/**
+ * The metrics server: GET /metrics only, on its own port, so that the
+ * NetworkPolicy can admit Prometheus to it and not to the proxy port. It
+ * needs no caller credential: the metrics hold counts, model names and
+ * times, no secret.
+ */
+export function createMetricsServer(counter) {
+  return http.createServer((req, res) => {
+    if (req.method === "GET" && (req.url ?? "").split("?")[0] === "/metrics") {
+      res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+      res.end(counter.metrics());
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+}
+
 /**
  * The HTTP server for requests on terminated hosts. socket.agyHost names the
  * host. logHeaderNames logs the request header names of each new set seen on
- * a forward, never the values. allowlist: see parseHeaderList.
+ * a forward, never the values. allowlist: see parseHeaderList. quota: see
+ * createQuotaCounter.
  */
 export function createTerminatedServer({
   accessToken, fetchImpl = fetch, logger = log, logHeaderNames = false, allowlist = null,
-  bufferBudget = MAX_BUFFERED_BYTES,
+  bufferBudget = MAX_BUFFERED_BYTES, quota = createQuotaCounter({ logger }),
 }) {
   const seenHeaderSets = new Set();
   let buffered = 0;
@@ -365,12 +513,36 @@ export function createTerminatedServer({
         if (!STRIPPED_HEADERS.includes(name) && name !== "content-encoding") out[name] = value;
       });
       res.writeHead(upstream.status, out);
-      if (upstream.body) {
-        const source = Readable.fromWeb(upstream.body);
-        // Registered before pipeline's own listener, so it runs first.
-        source.on("error", (error) => { upstreamError ??= error; });
-        await pipeline(source, res);
-      } else res.end();
+      const bare = path.split("?")[0];
+      if (upstream.status >= 400) logger(host, req.method, bare, "upstream", upstream.status);
+      // A 429 is counted also when its body fails or the client goes away.
+      // The first bytes of its body give the reset time.
+      const errorBody = upstream.status === 429 ? [] : null;
+      let errorBytes = 0;
+      try {
+        if (upstream.body) {
+          const source = Readable.fromWeb(upstream.body);
+          // Registered before pipeline's own listener, so it runs first.
+          source.on("error", (error) => { upstreamError ??= error; });
+          const tap = new Transform({
+            transform(chunk, _encoding, done) {
+              if (errorBody && errorBytes < MAX_ERROR_BODY_BYTES) {
+                const part = chunk.subarray(0, MAX_ERROR_BODY_BYTES - errorBytes);
+                errorBody.push(part); errorBytes += part.length;
+              }
+              done(null, chunk);
+            },
+          });
+          await pipeline(source, tap, res);
+        } else res.end();
+      } finally {
+        if (errorBody) {
+          quota.record({
+            host, path: bare, model: requestModel(body),
+            ...parseQuotaError(Buffer.concat(errorBody).toString("utf8"), upstream.headers.get("retry-after") ?? undefined),
+          });
+        }
+      }
     } catch (error) {
       // A client that went away aborts the upstream call; that is no fault.
       if (clientGone) return;
@@ -532,14 +704,15 @@ export function egressProxyFromEnv(env = process.env, logger = log) {
 
 /**
  * The broker. callerSecret: see createCallerCheck; without it, every request
- * but /healthz gets 407.
+ * but /healthz gets 407. quota: see createQuotaCounter.
  */
 export function createBroker({
   readToken, tlsOptions, fetchImpl = fetch, logHeaderNames = false, allowlist = null,
   egressProxy = null, egressHandshakeMs = EGRESS_HANDSHAKE_MS, logger = log, callerSecret = null,
+  quota = createQuotaCounter({ logger }),
 }) {
   const accessToken = createTokenSource({ readToken, fetchImpl });
-  const terminated = createTerminatedServer({ accessToken, fetchImpl, logHeaderNames, allowlist });
+  const terminated = createTerminatedServer({ accessToken, fetchImpl, logHeaderNames, allowlist, quota });
   const isCaller = createCallerCheck(callerSecret);
 
   const server = http.createServer(async (req, res) => {
@@ -622,6 +795,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const tokenFile = process.env.AGY_BROKER_TOKEN_FILE ?? "/run/secrets/agy-broker/token.json";
   const egressProxy = egressProxyFromEnv();
   const callerSecret = callerSecretFromFile(process.env.AGY_BROKER_CALLER_SECRET_FILE ?? "/run/secrets/agy-broker-caller/secret");
+  const quota = createQuotaCounter();
   const server = createBroker({
     readToken: () => JSON.parse(readFileSync(tokenFile, "utf8")),
     tlsOptions: {
@@ -634,10 +808,16 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     allowlist: parseHeaderList(process.env.AGY_BROKER_FORWARD_HEADERS),
     egressProxy,
     callerSecret,
+    quota,
   });
   // All addresses: the runner connects through a Service. The NetworkPolicy
   // and the caller secret decide who can connect (see the top of this file).
   server.listen(port, listenHost, () => log(`listening on ${listenHost}:${port}`));
+  // The metrics (DIL-1174) on their own port. Empty or 0 turns them off.
+  const metricsPort = Number(process.env.AGY_BROKER_METRICS_PORT ?? 9464);
+  if (Number.isInteger(metricsPort) && metricsPort > 0 && metricsPort !== port) {
+    createMetricsServer(quota).listen(metricsPort, listenHost, () => log(`metrics on ${listenHost}:${metricsPort}/metrics`));
+  } else log("metrics are off");
   // A token or upstream error must never stop the broker. The request
   // handlers catch their errors; this catches one that they miss. Any other
   // error is a fault in the broker: exit, and the pod restarts it. That no

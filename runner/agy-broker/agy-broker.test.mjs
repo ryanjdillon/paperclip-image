@@ -7,6 +7,8 @@ import {
   MAX_HEADER_SETS, createTokenSource, dummyCredentials, forwardHeaders, isNetworkError, parseHeaderList, route,
   upstreamUrl, connectDecision, parseEgressProxy, DEFAULT_EGRESS_PROXY, egressProxyFromEnv,
   CALLER_USER, callerSecretFromFile, createCallerCheck,
+  createQuotaCounter, createMetricsServer, durationSeconds, parseQuotaError, requestModel,
+  MAX_MODEL_LABELS,
 } from "./agy-broker.mjs";
 
 const form = (fields) => new URLSearchParams(fields);
@@ -816,4 +818,127 @@ test("broker: the caller secret and header never reach the log", async () => {
     assert.deepEqual(egress.requests, ["CONNECT github.com:443 HTTP/1.1"]);
     assert.ok(!egress.heads.some((h) => /proxy-authorization/i.test(h)));
   } finally { await broker.shutdown(); egress.server.close(); }
+});
+
+// Upstream 429s (DIL-1174). The body is the shape of a Code Assist quota
+// error: google.rpc.Status with ErrorInfo and RetryInfo details.
+const QUOTA_BODY = JSON.stringify({ error: {
+  code: 429, message: "You have exhausted your capacity on this model.", status: "RESOURCE_EXHAUSTED",
+  details: [
+    { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", domain: "cloudcode-pa.googleapis.com",
+      metadata: { quotaResetDelay: "4h30m5.5s", quotaResetTimeStamp: "2027-01-01T00:00:00Z", model: "gemini-4-neon-high" } },
+    { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "16205.5s" },
+  ],
+} });
+
+test("durationSeconds: Go and protobuf durations; other text is null", () => {
+  assert.equal(durationSeconds("4h30m5.5s"), 16205.5);
+  assert.equal(durationSeconds("30s"), 30);
+  assert.equal(durationSeconds("250ms"), 0.25);
+  for (const text of ["", "4 hours", "-3s", "1d", undefined, 30]) assert.equal(durationSeconds(text), null, String(text));
+});
+
+test("parseQuotaError: reason and reset time, in the order ErrorInfo, RetryInfo, retry-after", () => {
+  const now = Date.parse("2026-12-30T10:00:00Z");
+  assert.deepEqual(parseQuotaError(QUOTA_BODY, undefined, now),
+    { reason: "QUOTA_EXHAUSTED", retryAfterSeconds: 16206, resetAt: "2026-12-30T14:30:06.000Z" });
+  const stampOnly = QUOTA_BODY.replace('"quotaResetDelay":"4h30m5.5s",', "");
+  assert.equal(parseQuotaError(stampOnly, undefined, now).resetAt, "2027-01-01T00:00:00.000Z");
+  const retryOnly = JSON.stringify([{ error: { code: 429, status: "RESOURCE_EXHAUSTED",
+    details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "30s" }] } }]);
+  assert.deepEqual(parseQuotaError(retryOnly, "999", now),
+    { reason: "RESOURCE_EXHAUSTED", retryAfterSeconds: 30, resetAt: "2026-12-30T10:00:30.000Z" });
+  assert.deepEqual(parseQuotaError("not json", "120", now),
+    { reason: "unknown", retryAfterSeconds: 120, resetAt: "2026-12-30T10:02:00.000Z" });
+  assert.deepEqual(parseQuotaError("", undefined, now), { reason: "unknown", retryAfterSeconds: null, resetAt: null });
+  // A reason that is not an upper-case code is not a label value.
+  const odd = JSON.stringify({ error: { status: "bad value\n", details: [] } });
+  assert.equal(parseQuotaError(odd, undefined, now).reason, "unknown");
+});
+
+test("requestModel: the top-level model when it is a safe label value", () => {
+  assert.equal(requestModel(Buffer.from(JSON.stringify({ model: "gemini-4-neon-high", request: {} }))), "gemini-4-neon-high");
+  assert.equal(requestModel(Buffer.from(JSON.stringify({ model: "a b\"c" }))), "unknown");
+  assert.equal(requestModel(Buffer.from("{")), "unknown");
+  assert.equal(requestModel(Buffer.alloc(0)), "unknown");
+});
+
+test("quota counter: metrics and one event line per 429; label values are capped", () => {
+  const logs = [];
+  let time = Date.parse("2026-12-30T10:00:00Z");
+  const quota = createQuotaCounter({ logger: (...parts) => logs.push(parts), now: () => time });
+  quota.record({ host: "h", path: "/v1internal:x", model: "m1", reason: "QUOTA_EXHAUSTED", retryAfterSeconds: 60,
+    resetAt: "2026-12-30T10:01:00.000Z" });
+  time += 1000;
+  quota.record({ host: "h", path: "/v1internal:x", model: "m1", reason: "QUOTA_EXHAUSTED", retryAfterSeconds: null, resetAt: null });
+  const text = quota.metrics();
+  assert.match(text, /^agy_broker_upstream_429_total\{model="m1",reason="QUOTA_EXHAUSTED"\} 2$/m);
+  assert.match(text, /^agy_broker_upstream_429_last_timestamp_seconds\{model="m1"\} 1798624801$/m);
+  assert.match(text, /^agy_broker_quota_reset_timestamp_seconds\{model="m1"\} 1798624860$/m);
+  assert.match(text, /^# TYPE agy_broker_upstream_429_total counter$/m);
+  assert.equal(logs.length, 2);
+  assert.equal(logs[0][0], "event");
+  assert.deepEqual(JSON.parse(logs[0][1]), { event: "upstream_429", time: "2026-12-30T10:00:00.000Z", host: "h",
+    path: "/v1internal:x", model: "m1", reason: "QUOTA_EXHAUSTED", retryAfterSeconds: 60, resetAt: "2026-12-30T10:01:00.000Z" });
+  for (let i = 0; i < MAX_MODEL_LABELS + 5; i += 1) {
+    quota.record({ host: "h", path: "/p", model: `x${i}`, reason: "R", retryAfterSeconds: null, resetAt: null });
+  }
+  const models = new Set([...quota.metrics().matchAll(/^agy_broker_upstream_429_total\{model="([^"]+)"/gm)].map((m) => m[1]));
+  assert.equal(models.size, MAX_MODEL_LABELS + 1);
+  assert.ok(models.has("other"));
+});
+
+test("terminated server: a 429 goes to agy whole, and is counted with its model and reset time", async () => {
+  const logs = [];
+  const quota = createQuotaCounter({ logger: (...parts) => logs.push(parts) });
+  const { server, port } = await startTerminated("daily-cloudcode-pa.googleapis.com",
+    () => new Response(QUOTA_BODY, { status: 429, headers: { "content-type": "application/json" } }), { quota });
+  try {
+    const r = await send(port, { path: "/v1internal:streamGenerateContent?alt=sse",
+      body: JSON.stringify({ model: "gemini-4-neon-high", request: { contents: [] } }),
+      headers: { authorization: `Bearer ${DUMMY_ACCESS_TOKEN}`, "content-type": "application/json" } });
+    assert.equal(r.status, 429);
+    assert.equal(r.body, QUOTA_BODY);
+    await until(() => logs.length === 1);
+    const event = JSON.parse(logs[0][1]);
+    assert.equal(event.path, "/v1internal:streamGenerateContent");
+    assert.equal(event.host, "daily-cloudcode-pa.googleapis.com");
+    assert.equal(event.model, "gemini-4-neon-high");
+    assert.equal(event.reason, "QUOTA_EXHAUSTED");
+    assert.equal(event.retryAfterSeconds, 16206);
+    assert.match(quota.metrics(), /agy_broker_upstream_429_total\{model="gemini-4-neon-high",reason="QUOTA_EXHAUSTED"\} 1/);
+    assert.ok(!JSON.stringify(logs).includes(REAL_ACCESS));
+  } finally { server.close(); }
+});
+
+test("terminated server: other statuses are not counted; an error status is logged", async () => {
+  const logs = [];
+  const quota = createQuotaCounter({ logger: (...parts) => logs.push(parts) });
+  for (const status of [200, 500]) {
+    const { server, port, logs: serverLogs } = await startTerminated("cloudcode-pa.googleapis.com",
+      () => new Response("x", { status }), { quota });
+    try {
+      const r = await send(port, { path: "/v1internal:generateContent", body: "{}", headers: { authorization: `Bearer ${DUMMY_ACCESS_TOKEN}` } });
+      assert.equal(r.status, status);
+      assert.equal(serverLogs.some((line) => line.endsWith("upstream 500")), status === 500);
+    } finally { server.close(); }
+  }
+  assert.equal(logs.length, 0);
+  assert.doesNotMatch(quota.metrics(), /^agy_broker_upstream_429_total\{/m);
+});
+
+test("metrics server: GET /metrics only, with no caller credential", async () => {
+  const quota = createQuotaCounter({ logger: () => {} });
+  quota.record({ host: "h", path: "/p", model: "m", reason: "R", retryAfterSeconds: null, resetAt: null });
+  const server = createMetricsServer(quota);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const ok = await send(port, { method: "GET", path: "/metrics" });
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers["content-type"], /^text\/plain/);
+    assert.match(ok.body, /agy_broker_upstream_429_total\{model="m",reason="R"\} 1/);
+    assert.equal((await send(port, { method: "GET", path: "/dummy-credentials" })).status, 404);
+    assert.equal((await send(port, { method: "POST", path: "/metrics" })).status, 404);
+  } finally { server.close(); }
 });

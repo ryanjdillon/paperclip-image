@@ -108,6 +108,27 @@ The runner itself:
     `x-goog-user-project`.
   - The broker holds at most 64 MiB of request bodies at one time, across
     requests. Above that it answers 503.
+  - Upstream 429s (DIL-1174). Antigravity has no quota API, so a 429 from
+    cloudcode-pa is the only quota signal. agy gets the 429 as before. The
+    broker also:
+    - logs one event line for each 429, for the quota controller
+      (DIL-1175): `[agy-broker] event {"event":"upstream_429","time":...,
+      "host":...,"path":"/v1internal:streamGenerateContent","model":...,
+      "reason":"QUOTA_EXHAUSTED","retryAfterSeconds":16206,"resetAt":...}`.
+      `model` is the top-level `model` of the request body. `reason` is
+      the `google.rpc.ErrorInfo` reason, else the status (such as
+      `RESOURCE_EXHAUSTED`). The reset time comes from the ErrorInfo
+      `quotaResetDelay` or `quotaResetTimeStamp`, else the `RetryInfo`
+      `retryDelay`, else `retry-after`. Without them, both fields are
+      `null`. The line holds no header, token or prompt text.
+    - serves Prometheus metrics at `GET /metrics` on its own port,
+      `AGY_BROKER_METRICS_PORT` (default `9464`; empty or `0` turns it
+      off), with no caller credential:
+      `agy_broker_upstream_429_total{model,reason}`,
+      `agy_broker_upstream_429_last_timestamp_seconds{model}` and
+      `agy_broker_quota_reset_timestamp_seconds{model}`. After the first 32
+      models or 16 reasons, a new value counts as `other`.
+    - logs each other upstream status of 400 or more.
   - `agy-acp` needs the broker's CA at `/etc/paperclip-runner/agy/ca.crt`.
     Before every start, it writes the broker's dummy credentials and
     `{"auth": {"type": "oauth-personal"}}` to `$GEMINI_HOME/antigravity-acp/`.
