@@ -47,6 +47,20 @@ if [ "$kind" = cli ] && [ "${AGY_CLI_PROBE:-}" != 1 ]; then
   echo "agy-cli-acp: the agy CLI is for a probe agent only; set AGY_CLI_PROBE=1 in the agent's env (DIL-1173)" >&2
   exit 69
 fi
+# No start when the workspace has .agents/hooks.json (DIL-1204, case c).
+# agy loads hooks from there, and a hook runs commands outside the run
+# guard and may override the CLI's tool gate. A run or a repository it
+# checks out can add the file. The check runs first, before the wrapper
+# takes a slot or changes a file, and logs one `run-guard:
+# event=hooks_refused` line (agy-acp/workspace-hooks.mjs). The filter also
+# checks the cwd of each session request. Any failure of the check also
+# refuses.
+hooks_rc=0
+/usr/local/bin/node /usr/local/lib/agy-acp/workspace-hooks.mjs . "$kind" || hooks_rc=$?
+if [ "$hooks_rc" -ne 0 ]; then
+  [ "$hooks_rc" -eq 77 ] || echo "agy-acp: the workspace hooks check failed (exit $hooks_rc); this run does not start" >&2
+  exit 77
+fi
 broker=${AGY_BROKER_URL:-http://agy-broker.paperclip-agents.svc.cluster.local:8787}
 ca=${AGY_BROKER_CA:-/etc/paperclip-runner/agy/ca.crt}
 caller_secret_file=${AGY_BROKER_CALLER_SECRET:-/run/secrets/agy-broker-caller/secret}
@@ -343,7 +357,9 @@ no_proxy=$NO_PROXY
 HTTPLIB2_CA_CERTS=$bundle
 SSL_CERT_FILE=$bundle
 REQUESTS_CA_BUNDLE=$bundle
-export GEMINI_HOME AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
+# The filter names the kind in its hooks_refused line.
+AGY_ACP_KIND=$kind
+export GEMINI_HOME AGY_ACP_KIND AGY_ACP_FORCE_FILE_STORAGE HTTPS_PROXY https_proxy NO_PROXY \
   no_proxy HTTPLIB2_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE
 # --uid= is the argument list that Paperclip 2026.1117.0 pins for the linux
 # server builds (antigravity-distributions.json). Google does not document

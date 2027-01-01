@@ -39,6 +39,7 @@ import { realpathSync } from "node:fs";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createSessionModel } from "./session-model.mjs";
+import { refuseWorkspaceHooks } from "./workspace-hooks.mjs";
 
 export const SESSION_METHODS = new Set([
   "session/new", "session/load", "session/resume", "session/fork",
@@ -103,7 +104,11 @@ function disableTools(params, disabled) {
 
 // Returns the line to send to the server and the names of the MCP servers
 // that were removed. A line that is not a session request stays the same.
-export function filterLine(line, disabled = DISABLED_TOOLS) {
+// checkHooks(cwd) returns the path of a workspace hooks file under the
+// session's cwd, or null (workspace-hooks.mjs, DIL-1204). When it returns a
+// path, `refused` is the error response for the client, and the request
+// must not go to the server.
+export function filterLine(line, disabled = DISABLED_TOOLS, checkHooks = () => null) {
   const same = { line, removed: [] };
   // A fast path for the many lines that are not session requests. A method
   // written with JSON escapes gets past it. acpx writes with
@@ -118,6 +123,20 @@ export function filterLine(line, disabled = DISABLED_TOOLS) {
   }
   if (!SESSION_METHODS.has(message?.method) || !isObject(message.params)) return same;
   const { params } = message;
+  // agy takes the session's cwd as the workspace. A request with no cwd
+  // is checked against this process's cwd, the one the wrapper checked.
+  const hooks = checkHooks(typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd());
+  if (hooks !== null) {
+    const refused = JSON.stringify({
+      jsonrpc: "2.0",
+      id: message.id ?? null,
+      error: {
+        code: -32603,
+        message: `agy-acp: the workspace has ${hooks}; agy would load its hooks, so the runner refuses this session (DIL-1204)`,
+      },
+    });
+    return { line: null, removed: [], refused };
+  }
   let removed = [];
   if (Array.isArray(params.mcpServers)) {
     const isRemote = (server) => REMOTE_TYPES.has(server?.type);
@@ -179,8 +198,16 @@ export function main([server, ...args]) {
     const output = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     output.on("line", (raw) => sessionModel.fromServer(raw));
   }
+  const checkHooks = (cwd) =>
+    refuseWorkspaceHooks(cwd, { kind: process.env.AGY_ACP_KIND, where: "session" });
   input.on("line", (raw) => {
-    const { line, removed } = filterLine(raw, disabled);
+    const { line, removed, refused } = filterLine(raw, disabled, checkHooks);
+    if (refused) {
+      // The server never sees the request. stdout is a pipe: a write of
+      // one line goes out whole.
+      process.stdout.write(`${refused}\n`);
+      return;
+    }
     if (removed.length > 0) {
       process.stderr.write(
         `agy-acp: removed HTTP and SSE MCP servers that the runner cannot reach: ${JSON.stringify(removed)}\n`,

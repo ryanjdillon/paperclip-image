@@ -138,6 +138,20 @@ The runner itself:
     This stops accidents, not a hostile agent.
   - Its tests (`runner/run-guard/run-guard.test.mjs`) run in the image
     build.
+  - Workspace hooks (DIL-1204, case c; owner decision 2027-01-01, DIL-1235):
+    agy loads hooks from `.agents/hooks.json` under the session's cwd. A
+    hook runs commands outside the guard, and may override the CLI's tool
+    gate. A run, or a repository that it checks out, can add the file. So
+    `agy-acp` and `agy-cli-acp` do not start when their cwd has an entry
+    at that path (a file, a directory or a link), and the filter refuses a
+    session request whose `cwd` has one (a JSON-RPC error; agy never sees
+    the request). The wrapper exits 77 before it takes a slot or changes a
+    file. Each refusal logs one line, to stderr and the pod log:
+    `run-guard: event=hooks_refused run=<PAPERCLIP_RUN_ID> agent=<PAPERCLIP_AGENT_ID> kind=server|cli where=start|session path=<path>`.
+    The check runs only at start and on each session request: a file that
+    the run writes later counts only from the next start or session.
+    `runner/agy-acp/workspace-hooks.mjs`; its tests
+    (`workspace-hooks.test.mjs`, `hooks.test.sh`) run in the image build.
 - Google Antigravity's ACP server (`agy-acp`, `runner/agy-acp.sh`), for a
   `gemini_local` agent with `agentCommand: agy-acp`. It uses a Google sign-in
   (a Gemini subscription), so it needs no API key.
@@ -364,8 +378,9 @@ The runner itself:
     - Not a hard limit: the agent runs as the same user and can change
       `hooks.json` during a run. The next start rewrites it. Whether the CLI
       reads the file once or before each call is not known.
-    - A `.agents/hooks.json` in the workspace merges with it. Whether an
-      `allow` there beats this `deny` is not known.
+    - A `.agents/hooks.json` in the workspace would merge with it, so the
+      wrapper refuses to start when the workspace has one (DIL-1204, see
+      the run guard above).
   - Sign-in: the same broker, caller secret, slot and home as `agy-acp`.
     The wrapper writes the broker's dummy refresh token to
     `antigravity-cli/antigravity-oauth-token`, in the CLI's format, with an
